@@ -194,3 +194,26 @@ pub mod cs_opt_string {
         }
     }
 }
+
+/// Optional time. One nobody can read counts as missing: it must not cost the whole file.
+/// KeePassXC opens such a file as well.
+pub mod cs_opt_time {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    use crate::format::xml_db::timestamp::Timestamp;
+
+    pub fn serialize<S>(data: &Option<Timestamp>, s: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        super::cs_opt_string::serialize(data, s)
+    }
+
+    pub fn deserialize<'de, D>(d: D) -> Result<Option<Timestamp>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let text = Option::<String>::deserialize(d)?;
+        Ok(text.and_then(|text| Timestamp::read(text.trim())))
+    }
+}

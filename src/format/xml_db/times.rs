@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::format::xml_db::{
-    custom_serde::{cs_opt_bool, cs_opt_fromstr, cs_opt_string},
+    custom_serde::{cs_opt_bool, cs_opt_fromstr, cs_opt_time},
     timestamp::{Timestamp, TimestampMode},
 };
 
@@ -13,13 +13,13 @@ pub struct Times {
     // emit `<Tag/>` for None - KeePass2 / KeePassXC then try to parse that as
     // a dateTime / number / bool and fail with "Invalid number value" /
     // "Invalid Base64 string". See keepass-rs interop bug investigation.
-    #[serde(default, with = "cs_opt_string", skip_serializing_if = "Option::is_none")]
+    #[serde(default, with = "cs_opt_time", skip_serializing_if = "Option::is_none")]
     pub creation_time: Option<Timestamp>,
-    #[serde(default, with = "cs_opt_string", skip_serializing_if = "Option::is_none")]
+    #[serde(default, with = "cs_opt_time", skip_serializing_if = "Option::is_none")]
     pub last_modification_time: Option<Timestamp>,
-    #[serde(default, with = "cs_opt_string", skip_serializing_if = "Option::is_none")]
+    #[serde(default, with = "cs_opt_time", skip_serializing_if = "Option::is_none")]
     pub last_access_time: Option<Timestamp>,
-    #[serde(default, with = "cs_opt_string", skip_serializing_if = "Option::is_none")]
+    #[serde(default, with = "cs_opt_time", skip_serializing_if = "Option::is_none")]
     pub expiry_time: Option<Timestamp>,
 
     #[serde(default, with = "cs_opt_bool", skip_serializing_if = "Option::is_none")]
@@ -27,7 +27,7 @@ pub struct Times {
     #[serde(default, with = "cs_opt_fromstr", skip_serializing_if = "Option::is_none")]
     pub usage_count: Option<usize>,
 
-    #[serde(default, with = "cs_opt_string", skip_serializing_if = "Option::is_none")]
+    #[serde(default, with = "cs_opt_time", skip_serializing_if = "Option::is_none")]
     pub location_changed: Option<Timestamp>,
 }
 

@@ -1,0 +1,269 @@
+//! Builds whole KDBX files out of parts a test can choose freely: header fields, inner header and
+//! XML. Everything is sealed with the right hashes and keys, so that a damaged part reaches the
+//! code that reads it. None of the code under test is used here.
+#![allow(dead_code)] // not every test needs all of it
+
+use aes::Aes256;
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use chacha20::ChaCha20;
+use cipher::{BlockCipherEncrypt, KeyInit, KeyIvInit, StreamCipher};
+use hmac::{Hmac, Mac};
+use keepass::DatabaseKey;
+use sha2::{Digest, Sha256, Sha512};
+use std::{convert::TryInto, io::Write};
+
+const PASSWORD: &str = "test";
+const MASTER_SEED: [u8; 32] = [1; 32];
+const KDF_SEED: [u8; 32] = [2; 32];
+const KDF_ROUNDS: u64 = 1;
+const OUTER_IV: [u8; 12] = [3; 12];
+const INNER_KEY: [u8; 32] = [4; 32];
+const STREAM_START: [u8; 32] = [5; 32];
+
+const CHACHA20: [u8; 16] = [
+    0xd6, 0x03, 0x8a, 0x2b, 0x8b, 0x6f, 0x4c, 0xb5, 0xa5, 0x24, 0x33, 0x9a, 0x31, 0xdb, 0xb5, 0x9a,
+];
+const AES_KDF: [u8; 16] = [
+    0xc9, 0xd9, 0xf3, 0x9a, 0x62, 0x8a, 0x44, 0x60, 0xbf, 0x74, 0x0d, 0x08, 0xc1, 0x8a, 0x4f, 0xea,
+];
+
+pub fn key() -> DatabaseKey {
+    DatabaseKey::new().with_password(PASSWORD)
+}
+
+fn sha256(parts: &[&[u8]]) -> Vec<u8> {
+    let mut digest = Sha256::new();
+    parts.iter().for_each(|part| digest.update(part));
+    digest.finalize().to_vec()
+}
+
+fn sha512(parts: &[&[u8]]) -> Vec<u8> {
+    let mut digest = Sha512::new();
+    parts.iter().for_each(|part| digest.update(part));
+    digest.finalize().to_vec()
+}
+
+fn hmac(key: &[u8], parts: &[&[u8]]) -> Vec<u8> {
+    let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(key).unwrap();
+    parts.iter().for_each(|part| mac.update(part));
+    mac.finalize().into_bytes().to_vec()
+}
+
+fn chacha20(key: &[u8], data: &[u8]) -> Vec<u8> {
+    let mut data = data.to_vec();
+    ChaCha20::new_from_slices(key, &OUTER_IV)
+        .unwrap()
+        .apply_keystream(&mut data);
+    data
+}
+
+fn composite_key() -> Vec<u8> {
+    sha256(&[&sha256(&[PASSWORD.as_bytes()])])
+}
+
+/// A key after AES-KDF with [KDF_SEED] and [KDF_ROUNDS].
+fn transformed_key(composite: &[u8]) -> Vec<u8> {
+    let cipher = Aes256::new_from_slice(&KDF_SEED).unwrap();
+    let mut halves = Vec::new();
+    for half in composite.chunks(16) {
+        let mut block = half.try_into().unwrap();
+        for _ in 0..KDF_ROUNDS {
+            cipher.encrypt_block(&mut block);
+        }
+        halves.extend_from_slice(&block);
+    }
+    sha256(&[&halves])
+}
+
+pub fn gzip(data: &[u8]) -> Vec<u8> {
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    encoder.write_all(data).unwrap();
+    encoder.finish().unwrap()
+}
+
+pub fn base64(data: impl AsRef<[u8]>) -> String {
+    STANDARD.encode(data)
+}
+
+/// One value of a variant dictionary: its type, its name and its bytes.
+pub fn variant(kind: u8, name: &str, value: &[u8]) -> Vec<u8> {
+    let mut out = vec![kind];
+    out.extend((name.len() as u32).to_le_bytes());
+    out.extend(name.as_bytes());
+    out.extend((value.len() as u32).to_le_bytes());
+    out.extend(value);
+    out
+}
+
+/// One field of an inner header or of the outer header of a KDBX 4 file.
+pub fn field(kind: u8, value: &[u8]) -> Vec<u8> {
+    let mut out = vec![kind];
+    out.extend((value.len() as u32).to_le_bytes());
+    out.extend(value);
+    out
+}
+
+/// The parts of a KDBX 4 file. `new` gives a valid one.
+#[derive(Clone)]
+pub struct Kdbx4 {
+    /// The outer header, from the signature to its end field.
+    pub header: Vec<u8>,
+    pub inner_header: Vec<u8>,
+    pub xml: Vec<u8>,
+}
+
+impl Kdbx4 {
+    pub fn new(xml: impl AsRef<[u8]>) -> Self {
+        Kdbx4 {
+            header: Self::header_with(&Self::kdf_parameters()),
+            inner_header: [
+                field(1, &3u32.to_le_bytes()), // the inner stream is ChaCha20
+                field(2, &INNER_KEY),
+                field(0, &[]),
+            ]
+            .concat(),
+            xml: xml.as_ref().to_vec(),
+        }
+    }
+
+    pub fn kdf_parameters() -> Vec<u8> {
+        let mut out = vec![0x00, 0x01];
+        out.extend(variant(0x42, "$UUID", &AES_KDF));
+        out.extend(variant(0x05, "R", &KDF_ROUNDS.to_le_bytes()));
+        out.extend(variant(0x42, "S", &KDF_SEED));
+        out.push(0);
+        out
+    }
+
+    pub fn header_with(kdf_parameters: &[u8]) -> Vec<u8> {
+        [
+            vec![
+                0x03, 0xd9, 0xa2, 0x9a, 0x67, 0xfb, 0x4b, 0xb5, 0x01, 0x00, 0x04, 0x00,
+            ],
+            field(2, &CHACHA20),
+            field(3, &1u32.to_le_bytes()), // gzip
+            field(4, &MASTER_SEED),
+            field(7, &OUTER_IV),
+            field(11, kdf_parameters),
+            field(0, b"\r\n\r\n"),
+        ]
+        .concat()
+    }
+
+    /// Put these files in front of the end of the inner header.
+    pub fn with_binaries<'a>(mut self, binaries: impl IntoIterator<Item = &'a [u8]>) -> Self {
+        let end = self.inner_header.split_off(self.inner_header.len() - 5);
+        for binary in binaries {
+            self.inner_header.extend(field(3, &[&[0], binary].concat()));
+        }
+        self.inner_header.extend(end);
+        self
+    }
+
+    pub fn seal(&self) -> Vec<u8> {
+        self.seal_payload(&gzip(&[self.inner_header.as_slice(), &self.xml].concat()))
+    }
+
+    /// Seal bytes that take the place of the compressed inner header and XML.
+    pub fn seal_payload(&self, compressed: &[u8]) -> Vec<u8> {
+        let transformed = transformed_key(&composite_key());
+        let master_key = sha256(&[&MASTER_SEED, &transformed]);
+        let hmac_key = sha512(&[&MASTER_SEED, &transformed, &[1]]);
+        let block_key = |index: u64| sha512(&[&index.to_le_bytes(), &hmac_key]);
+
+        let mut file = self.header.clone();
+        file.extend(sha256(&[&self.header]));
+        file.extend(hmac(&block_key(u64::MAX), &[&self.header]));
+        let encrypted = chacha20(&master_key, compressed);
+        for (index, &block) in [encrypted.as_slice(), &[]].iter().enumerate() {
+            let index = index as u64;
+            let size = (block.len() as u32).to_le_bytes();
+            file.extend(hmac(&block_key(index), &[&index.to_le_bytes(), &size, block]));
+            file.extend(size);
+            file.extend(block);
+        }
+        file
+    }
+}
+
+/// The parts of a KDBX 3 file. `new` gives a valid one.
+#[derive(Clone)]
+pub struct Kdbx3 {
+    /// The outer header, from the signature to its end field.
+    pub header: Vec<u8>,
+    pub xml: Vec<u8>,
+}
+
+impl Kdbx3 {
+    pub fn new(xml: impl AsRef<[u8]>) -> Self {
+        Kdbx3 {
+            header: Self::header_with_stream_start(&STREAM_START),
+            xml: xml.as_ref().to_vec(),
+        }
+    }
+
+    pub fn header_with_stream_start(stream_start: &[u8]) -> Vec<u8> {
+        let field = |kind: u8, value: &[u8]| {
+            let mut out = vec![kind];
+            out.extend((value.len() as u16).to_le_bytes());
+            out.extend(value);
+            out
+        };
+        [
+            vec![
+                0x03, 0xd9, 0xa2, 0x9a, 0x67, 0xfb, 0x4b, 0xb5, 0x01, 0x00, 0x03, 0x00,
+            ],
+            field(2, &CHACHA20),
+            field(3, &1u32.to_le_bytes()), // gzip
+            field(4, &MASTER_SEED),
+            field(5, &KDF_SEED),
+            field(6, &KDF_ROUNDS.to_le_bytes()),
+            field(7, &OUTER_IV),
+            field(8, &INNER_KEY),
+            field(9, stream_start),
+            field(10, &3u32.to_le_bytes()), // the inner stream is ChaCha20
+            field(0, b"\r\n\r\n"),
+        ]
+        .concat()
+    }
+
+    pub fn seal(&self) -> Vec<u8> {
+        let mut payload = STREAM_START.to_vec();
+        for (index, block) in [gzip(&self.xml), Vec::new()].iter().enumerate() {
+            payload.extend((index as u32).to_le_bytes());
+            payload.extend(if block.is_empty() {
+                vec![0; 32]
+            } else {
+                sha256(&[block])
+            });
+            payload.extend((block.len() as u32).to_le_bytes());
+            payload.extend(block);
+        }
+        self.seal_payload(&payload)
+    }
+
+    /// Seal bytes that take the place of the stream start and the blocks.
+    pub fn seal_payload(&self, payload: &[u8]) -> Vec<u8> {
+        let master_key = sha256(&[&MASTER_SEED, &transformed_key(&composite_key())]);
+        [self.header.clone(), chacha20(&master_key, payload)].concat()
+    }
+}
+
+/// A document with these children in its first group.
+pub fn document(children: &str) -> String {
+    document_with("", children)
+}
+
+/// A document with these children in `Meta` and in its first group.
+pub fn document_with(meta: &str, children: &str) -> String {
+    format!(
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?><KeePassFile><Meta><Generator>Test</Generator>{meta}</Meta>\
+         <Root><Group><UUID>{}</UUID><Name>Root</Name>{children}</Group></Root></KeePassFile>",
+        id(0)
+    )
+}
+
+/// The Base64 form of an id made from a number.
+pub fn id(number: u128) -> String {
+    base64((number + (0x0a << 120)).to_be_bytes())
+}

@@ -8,7 +8,7 @@ use crate::{
     compression::Compression,
     db::Color,
     format::xml_db::{
-        custom_serde::{cs_base64, cs_opt_bool, cs_opt_fromstr, cs_opt_string},
+        custom_serde::{cs_base64, cs_opt_bool, cs_opt_fromstr, cs_opt_string, cs_opt_time},
         entry::UnprotectError,
         timestamp::Timestamp,
         UUID,
@@ -30,13 +30,13 @@ pub struct Meta {
     #[serde(default, with = "cs_opt_string", skip_serializing_if = "Option::is_none")]
     database_name: Option<String>,
 
-    #[serde(default, with = "cs_opt_string", skip_serializing_if = "Option::is_none")]
+    #[serde(default, with = "cs_opt_time", skip_serializing_if = "Option::is_none")]
     database_name_changed: Option<Timestamp>,
 
     #[serde(default, with = "cs_opt_string", skip_serializing_if = "Option::is_none")]
     database_description: Option<String>,
 
-    #[serde(default, with = "cs_opt_string", skip_serializing_if = "Option::is_none")]
+    #[serde(default, with = "cs_opt_time", skip_serializing_if = "Option::is_none")]
     database_description_changed: Option<Timestamp>,
 
     // KeePass writes `<DefaultUserName>` (capital N in Name); naive
@@ -55,7 +55,7 @@ pub struct Meta {
     #[serde(
         default,
         rename = "DefaultUserNameChanged",
-        with = "cs_opt_string",
+        with = "cs_opt_time",
         skip_serializing_if = "Option::is_none"
     )]
     default_username_changed: Option<Timestamp>,
@@ -66,7 +66,7 @@ pub struct Meta {
     #[serde(default, with = "cs_opt_string", skip_serializing_if = "Option::is_none")]
     color: Option<Color>,
 
-    #[serde(default, with = "cs_opt_string", skip_serializing_if = "Option::is_none")]
+    #[serde(default, with = "cs_opt_time", skip_serializing_if = "Option::is_none")]
     master_key_changed: Option<Timestamp>,
 
     #[serde(default, with = "cs_opt_fromstr", skip_serializing_if = "Option::is_none")]
@@ -92,13 +92,13 @@ pub struct Meta {
     )]
     recycle_bin_uuid: Option<UUID>,
 
-    #[serde(default, with = "cs_opt_string", skip_serializing_if = "Option::is_none")]
+    #[serde(default, with = "cs_opt_time", skip_serializing_if = "Option::is_none")]
     recycle_bin_changed: Option<Timestamp>,
 
     #[serde(default, with = "cs_opt_string", skip_serializing_if = "Option::is_none")]
     entry_templates_group: Option<UUID>,
 
-    #[serde(default, with = "cs_opt_string", skip_serializing_if = "Option::is_none")]
+    #[serde(default, with = "cs_opt_time", skip_serializing_if = "Option::is_none")]
     entry_templates_group_changed: Option<Timestamp>,
 
     #[serde(default, with = "cs_opt_string", skip_serializing_if = "Option::is_none")]
@@ -113,7 +113,7 @@ pub struct Meta {
     #[serde(default, with = "cs_opt_fromstr", skip_serializing_if = "Option::is_none")]
     history_max_size: Option<isize>,
 
-    #[serde(default, with = "cs_opt_string", skip_serializing_if = "Option::is_none")]
+    #[serde(default, with = "cs_opt_time", skip_serializing_if = "Option::is_none")]
     settings_changed: Option<Timestamp>,
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -357,7 +357,7 @@ struct CustomDataItem {
     // KeePass2 fails to parse the empty `<LastModificationTime/>` as
     // base64 ticks. CustomData entries from KeePass plugins frequently
     // lack a timestamp, so this matters in real vaults.
-    #[serde(default, with = "cs_opt_string", skip_serializing_if = "Option::is_none")]
+    #[serde(default, with = "cs_opt_time", skip_serializing_if = "Option::is_none")]
     last_modification_time: Option<Timestamp>,
 }
 
@@ -487,7 +487,7 @@ pub struct Icon {
     #[serde(default, with = "cs_opt_string", skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
 
-    #[serde(default, with = "cs_opt_string", skip_serializing_if = "Option::is_none")]
+    #[serde(default, with = "cs_opt_time", skip_serializing_if = "Option::is_none")]
     pub last_modification_time: Option<Timestamp>,
 
     #[serde(with = "cs_base64")]

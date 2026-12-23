@@ -23,7 +23,7 @@ use crate::{
     crypt::ciphers::Cipher,
     db::{GroupId, Value},
     format::xml_db::{
-        custom_serde::cs_opt_string, entry::UnprotectError, group::Group, meta::Meta, timestamp::Timestamp,
+        custom_serde::cs_opt_time, entry::UnprotectError, group::Group, meta::Meta, timestamp::Timestamp,
     },
 };
 #[cfg(feature = "save_kdbx4")]
@@ -252,7 +252,7 @@ pub struct DeletedObject {
 
     // See note in `meta.rs` - `Option<Timestamp>` must skip when None or
     // KeePass2 chokes parsing the empty `<DeletionTime/>` as base64 ticks.
-    #[serde(default, with = "cs_opt_string", skip_serializing_if = "Option::is_none")]
+    #[serde(default, with = "cs_opt_time", skip_serializing_if = "Option::is_none")]
     deletion_time: Option<Timestamp>,
 }
 
