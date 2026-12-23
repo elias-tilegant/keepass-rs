@@ -647,43 +647,45 @@ fn referenced_custom_icons(db: &Database) -> HashSet<CustomIconId> {
 /// The entries and groups only `holder` has, because `other` has deleted them for good after they
 /// were changed or moved last.
 ///
-/// Who moves a group moves what is in it, and nothing in there gets a new time. So the move of a
-/// group counts for all below it, as long as `other` has deleted the groups in between and that
-/// one as well: taken out of the recycle bin, a group keeps its entries although another device
-/// has emptied the bin before. What was deleted on its own out of a group that merely moved stays
-/// deleted. A new name for a group says nothing about its entries.
+/// Who moves a group moves what is in it, and nothing in there gets a new time. So a move that the
+/// group outlives its deletion by counts for all below it, down to the next group that was deleted
+/// after that: taken out of the recycle bin, a group keeps its entries although another device has
+/// emptied the bin before. Below a group `other` still has, what is missing there was deleted on
+/// its own, and stays deleted. A new name for a group says nothing about its entries.
 ///
 /// A deletion without a time says less than a change with one, whichever side it comes from.
 fn deleted_by(other: &Database, holder: &Database) -> HashSet<uuid::Uuid> {
-    let is_deleted =
-        |id: &GroupId| !other.groups.contains_key(id) && other.deleted_objects.contains_key(&id.uuid());
-    // From above, when each deleted group was moved last, on its own or along with others.
+    let is_gone = |id: uuid::Uuid, touched: Option<NaiveDateTime>| {
+        let deleted = other.deleted_objects.get(&id);
+        deleted.is_some_and(|deleted| match (deleted, touched) {
+            (Some(deleted), Some(touched)) => *deleted >= touched,
+            (None, Some(_)) => false,
+            (_, None) => true,
+        })
+    };
+    let is_missing = |id: &GroupId| !other.groups.contains_key(id);
+    // From above, the last move that counts for what is in each group `other` does not have.
     let mut moved: HashMap<GroupId, Option<NaiveDateTime>> = HashMap::new();
     let mut next: Vec<(GroupId, Option<NaiveDateTime>)> = holder
         .groups
         .values()
-        .filter(|group| is_deleted(&group.id) && !group.parent.is_some_and(|parent| is_deleted(&parent)))
+        .filter(|group| is_missing(&group.id) && !group.parent.is_some_and(|parent| is_missing(&parent)))
         .map(|group| (group.id, None))
         .collect();
     while let Some((id, above)) = next.pop() {
         // Once each, also where a group is listed below itself.
         if let Some(group) = holder.groups.get(&id).filter(|_| !moved.contains_key(&id)) {
             let latest = group.times.location_changed.max(above);
+            let latest = latest.filter(|_| !is_gone(id.uuid(), latest));
             moved.insert(id, latest);
-            let below = group.groups.iter().filter(|id| is_deleted(id));
+            let below = group.groups.iter().filter(|id| is_missing(id));
             next.extend(below.map(|id| (*id, latest)));
         }
     }
 
     let holds = |id: uuid::Uuid, times: &Times, parent: Option<GroupId>| {
         let along = parent.and_then(|parent| moved.get(&parent).copied()).flatten();
-        let touched = times.last_modification.max(times.location_changed).max(along);
-        match (other.deleted_objects.get(&id), touched) {
-            (None, _) => false,
-            (Some(Some(deleted)), Some(touched)) => *deleted >= touched,
-            (Some(None), Some(_)) => false,
-            (Some(_), None) => true,
-        }
+        is_gone(id, times.last_modification.max(times.location_changed).max(along))
     };
     let groups = holder.groups.values().filter(|group| {
         !other.groups.contains_key(&group.id) && holds(group.id.uuid(), &group.times, group.parent)
@@ -695,6 +697,12 @@ fn deleted_by(other: &Database, holder: &Database) -> HashSet<uuid::Uuid> {
         .map(|group| group.id.uuid())
         .chain(entries.map(|entry| entry.id.uuid()))
         .collect()
+}
+
+/// Whether the move in the source is the later one. `None` if one has no time or both have the same.
+fn source_moved_later(dest: Option<NaiveDateTime>, source: Option<NaiveDateTime>) -> Option<bool> {
+    let (dest, source) = dest.zip(source)?;
+    (dest != source).then_some(source > dest)
 }
 
 /// What one side holds and the other one has deleted for good.
@@ -715,13 +723,80 @@ impl Deletions {
         (dest, dest_moved): (Option<GroupId>, Option<NaiveDateTime>),
         (source, source_moved): (Option<GroupId>, Option<NaiveDateTime>),
     ) -> Option<bool> {
-        match (dest_moved, source_moved) {
-            (Some(dest), Some(source)) if dest != source => return Some(source > dest),
-            _ => {}
+        let later = source_moved_later(dest_moved, source_moved);
+        if later.is_some() {
+            return later;
         }
         let dest_goes = dest.is_some_and(|id| self.in_source.contains(&id.uuid()));
         let source_goes = source.is_some_and(|id| self.in_dest.contains(&id.uuid()));
         (dest_goes != source_goes).then_some(dest_goes)
+    }
+
+    /// For each group that stands in another place in the source, whether it moves there. `None` if
+    /// nothing tells, and it stays.
+    ///
+    /// The places of the two sides can make a circle together. If the times tell each of them, two
+    /// devices have moved one group into the other, and that is refused. Otherwise nobody needs to
+    /// have done that: what was to move without a time stays then, or, where all of them have one,
+    /// what was to move below a group whose own place nothing tells.
+    fn group_moves(
+        &self,
+        dest_db: &Database,
+        source_db: &Database,
+    ) -> Result<HashMap<GroupId, Option<bool>>, MoveGroupError> {
+        let mut moves = HashMap::new();
+        let mut told_by_time = HashSet::new();
+        for (&id, source) in &source_db.groups {
+            let Some(dest) = dest_db
+                .groups
+                .get(&id)
+                .filter(|dest| dest.parent != source.parent)
+            else {
+                continue;
+            };
+            let [dest_moved, source_moved] = [dest, source].map(|group| group.times.location_changed);
+            let wins = self.source_place_wins((dest.parent, dest_moved), (source.parent, source_moved));
+            moves.insert(id, wins);
+            if source_moved_later(dest_moved, source_moved).is_some() {
+                told_by_time.insert(id);
+            }
+        }
+        loop {
+            let place = |id: GroupId| {
+                let moves = moves.get(&id) == Some(&Some(true));
+                let groups = if moves { &source_db.groups } else { &dest_db.groups };
+                groups.get(&id).and_then(|group| group.parent)
+            };
+            let circle_from = |id: GroupId| {
+                let mut way = vec![id];
+                while let Some(above) = place(*way.last()?) {
+                    if above == id {
+                        return Some(way);
+                    }
+                    if way.contains(&above) {
+                        return None;
+                    }
+                    way.push(above);
+                }
+                None
+            };
+            let mut moving = moves.iter().filter(|(_, wins)| **wins == Some(true));
+            let Some(mut circle) = moving.find_map(|(id, _)| circle_from(*id)) else {
+                return Ok(moves);
+            };
+            circle.retain(|id| moves.contains_key(id));
+            if circle.iter().all(|id| told_by_time.contains(id)) {
+                return Err(MoveGroupError::WouldCreateCycle);
+            }
+            circle.retain(|id| moves[id] == Some(true));
+            let all_have_a_time = circle.iter().all(|id| told_by_time.contains(id));
+            for id in circle {
+                if all_have_a_time || !told_by_time.contains(&id) {
+                    moves.insert(id, None);
+                    told_by_time.remove(&id);
+                }
+            }
+        }
     }
 }
 
@@ -814,6 +889,7 @@ fn merge_groups(dest_db: &mut Database, source_db: &Database, log: &mut MergeLog
     let groups_now = dest_db.groups.keys().cloned().collect::<HashSet<_>>();
 
     // Handle groups that exist in both source and destination.
+    let places = deletions.group_moves(dest_db, source_db)?;
     let mut moves = Vec::new();
     let root_id = dest_db.root().id();
     for &id in dest_groups.intersection(&source_groups) {
@@ -832,11 +908,7 @@ fn merge_groups(dest_db: &mut Database, source_db: &Database, log: &mut MergeLog
             // the destination on one silently discarded a move the other side
             // made in the same second, so it is reported like a missing
             // timestamp rather than decided here.
-            let source_wins = deletions.source_place_wins(
-                (dest_parent_id, dest.times.location_changed),
-                (source_parent_id, source.times.location_changed),
-            );
-            if let Some(source_wins) = source_wins {
+            if let Some(source_wins) = places.get(&id).copied().flatten() {
                 if source_wins {
                     // try to move the destination group to the new location.
 
@@ -3408,63 +3480,55 @@ mod merge_tests {
         }
     }
 
-    /// When something was changed or moved last, on its own or along with the groups above it that
-    /// the other side has deleted as well.
-    fn last_touched(
-        holder: &Database,
-        other: &Database,
-        times: &Times,
-        parent: Option<GroupId>,
-    ) -> Option<chrono::NaiveDateTime> {
-        let mut last = times.last_modification.max(times.location_changed);
-        let mut above = parent;
-        while let Some(id) = above {
-            if other.groups.contains_key(&id) || !other.deleted_objects.contains_key(&id.uuid()) {
-                break;
-            }
-            last = last.max(holder.groups[&id].times.location_changed);
-            above = holder.groups[&id].parent;
-        }
-        last
+    /// A group or an entry and the groups above it, without the root.
+    fn way_up(db: &Database, id: uuid::Uuid) -> Vec<uuid::Uuid> {
+        let above = |id| match db.entries.get(&EntryId::from_uuid(id)) {
+            Some(entry) => Some(entry.parent),
+            None => db.groups[&GroupId::from_uuid(id)].parent,
+        };
+        let way = std::iter::successors(Some(id), |id| above(*id).map(|parent| parent.uuid()));
+        way.filter(|id| *id != db.root().id().uuid()).collect()
     }
 
-    /// Merge `source` into `dest`. Nothing is left out with a warning, nothing that is still there
-    /// has a tombstone, and an entry is gone exactly if the side without it has deleted it after
-    /// it was changed or moved last. What stays has all the versions both sides hold, except for
+    /// Whatever is still there has no tombstone and all the versions both sides hold, except for
     /// the present one in `source` where `dest` has a later one: the merge does not archive that.
-    /// A deleted group is only there if something is in it, and one nobody has deleted always is.
-    fn merged(dest: &Database, source: &Database) -> (Database, super::MergeLog) {
-        let mut merged = dest.clone();
-        let log = merged.merge(source).unwrap();
-        assert!(log.warnings.is_empty(), "{:?}", log.warnings);
+    /// And what nobody has deleted after its own last change or move is still there.
+    fn look_after(dest: &Database, source: &Database, merged: &Database) {
         for uuid in merged.deleted_objects.keys() {
             assert!(!merged.entries.contains_key(&EntryId::from_uuid(*uuid)));
             assert!(!merged.groups.contains_key(&GroupId::from_uuid(*uuid)));
         }
         for (holder, other) in [(dest, source), (source, dest)] {
+            let may_go = |id: uuid::Uuid, times: &Times| {
+                let deleted = other.deleted_objects.get(&id);
+                deleted.is_some_and(|at| *at >= times.last_modification.max(times.location_changed))
+            };
             for (id, entry) in &holder.entries {
-                let touched = last_touched(holder, other, &entry.times, Some(entry.parent));
-                let deleted = other.deleted_objects.get(&id.uuid());
-                let deleted = !other.entries.contains_key(id) && deleted.is_some_and(|at| *at >= touched);
-                assert_eq!(merged.entries.contains_key(id), !deleted);
-                if !deleted {
-                    let mut held = versions(holder, *id);
-                    let later = dest.entries.get(id).map(|ours| ours.times.last_modification);
-                    if later > Some(entry.times.last_modification) {
-                        held.remove(entry.get(fields::NOTES).unwrap());
-                    }
-                    assert!(versions(&merged, *id).is_superset(&held));
+                if !merged.entries.contains_key(id) {
+                    assert!(!other.entries.contains_key(id) && may_go(id.uuid(), &entry.times));
+                    continue;
                 }
+                let mut held = versions(holder, *id);
+                let later = dest.entries.get(id).map(|ours| ours.times.last_modification);
+                if later > Some(entry.times.last_modification) {
+                    held.remove(entry.get(fields::NOTES).unwrap());
+                }
+                assert!(versions(merged, *id).is_superset(&held));
             }
             for (id, group) in &holder.groups {
-                let touched = last_touched(holder, other, &group.times, group.parent);
-                let deleted = other.deleted_objects.get(&id.uuid());
-                let deleted = !other.groups.contains_key(id) && deleted.is_some_and(|at| *at >= touched);
-                let group = merged.groups.get(id);
-                let empty = group.map(|group| group.entries.is_empty() && group.groups.is_empty());
-                assert_ne!(empty, if deleted { Some(true) } else { None });
+                if !merged.groups.contains_key(id) {
+                    assert!(!other.groups.contains_key(id) && may_go(id.uuid(), &group.times));
+                }
             }
         }
+    }
+
+    /// Merge `source` into `dest`, with nothing left out and no warning.
+    fn merged(dest: &Database, source: &Database) -> (Database, super::MergeLog) {
+        let mut merged = dest.clone();
+        let log = merged.merge(source).unwrap();
+        assert!(log.warnings.is_empty(), "{:?}", log.warnings);
+        look_after(dest, source, &merged);
         (merged, log)
     }
 
@@ -3776,6 +3840,95 @@ mod merge_tests {
         }
     }
 
+    /// A move counts for what is in the group only if the group outlives its deletion by it. One
+    /// that was deleted after that takes everything along, also what was deleted before it.
+    #[test]
+    fn a_group_deleted_after_it_was_moved_brings_nothing_back() {
+        let mut base = Database::new();
+        let root = base.root().id();
+        let safe = new_group(&mut base, root, 1);
+        let outer = new_group(&mut base, root, 1);
+        let inner = new_group(&mut base, outer, 1);
+        let [in_outer, in_inner] = [outer, inner].map(|group| new_entry(&mut base, group, 1));
+        let entry_moved = new_entry(&mut base, inner, 10);
+
+        // One device takes the group apart: an entry out of it, one deleted on its own, both in
+        // the second the other device has moved that entry in, and then all the rest.
+        let mut deleted = base.clone();
+        move_entry(&mut deleted, entry_moved, safe, 10);
+        delete_entry(&mut deleted, in_outer, 10);
+        delete_group(&mut deleted, inner, 10);
+        delete_group(&mut deleted, outer, 30);
+        let mut ours = base.clone();
+        move_group(&mut ours, outer, safe, 20);
+        for (merged, _) in merged_both_ways(&ours, &deleted) {
+            assert_eq!(merged.groups.len(), 2);
+            assert_eq!(merged.entries.len(), 1);
+            assert_eq!(merged.entry(entry_moved).unwrap().parent().id(), safe);
+        }
+
+        // Only the outer one was moved after its deletion.
+        let mut deleted = base.clone();
+        delete_entry(&mut deleted, in_inner, 10);
+        delete_group(&mut deleted, outer, 20);
+        deleted.deleted_objects.insert(inner.uuid(), second(30));
+        let mut ours = base.clone();
+        move_group(&mut ours, outer, safe, 25);
+        for (merged, _) in merged_both_ways(&ours, &deleted) {
+            assert!(merged.entry(in_outer).is_some());
+            assert!(merged.entry(in_inner).is_none());
+            assert!(merged.group(inner).is_none());
+        }
+
+        // Some programs write no times, for the entry and for its deletion.
+        let mut undated = base.clone();
+        undated.entry_mut(in_outer).unwrap().times.last_modification = None;
+        undated.entry_mut(in_outer).unwrap().times.location_changed = None;
+        let mut deleted = undated.clone();
+        delete_group(&mut deleted, outer, 30);
+        deleted.deleted_objects.insert(in_outer.uuid(), None);
+        for (merged, _) in merged_both_ways(&undated, &deleted) {
+            assert_eq!(merged.groups.len(), 2);
+            assert_eq!(merged.entries.len(), 0);
+        }
+    }
+
+    /// Who deletes a group for good knows nothing of a new one in it, and what was moved into that
+    /// one is deleted where it was before. It comes along when one of the two is moved later.
+    #[test]
+    fn a_new_group_brings_along_what_was_put_into_it() {
+        let mut base = Database::new();
+        let root = base.root().id();
+        let [bin, safe] = [(); 2].map(|()| new_group(&mut base, root, 1));
+        let outer = new_group(&mut base, bin, 1);
+        let known = new_group(&mut base, outer, 1);
+        let [entry, below] = [outer, known].map(|group| new_entry(&mut base, group, 1));
+        let mut emptied = base.clone();
+        delete_group(&mut emptied, outer, 20);
+
+        let mut ours = base.clone();
+        let new = new_group(&mut ours, outer, 10);
+        let newer = new_group(&mut ours, new, 10);
+        move_entry(&mut ours, entry, newer, 10);
+        move_group(&mut ours, known, newer, 10);
+        for restored in [outer, new] {
+            let mut ours = ours.clone();
+            move_group(&mut ours, restored, safe, 30);
+            for (merged, _) in merged_both_ways(&ours, &emptied) {
+                assert_eq!(merged.entry(entry).unwrap().parent().id(), newer);
+                assert_eq!(merged.entry(below).unwrap().parent().id(), known);
+                assert_eq!(merged.group(restored).unwrap().parent().unwrap().id(), safe);
+                assert_eq!(merged.group(outer).is_some(), restored == outer);
+            }
+        }
+        // Nobody has moved one of them since.
+        for (merged, _) in merged_both_ways(&ours, &emptied) {
+            assert!(merged.group(newer).is_some());
+            assert!(merged.entry(entry).is_none());
+            assert!(merged.group(known).is_none());
+        }
+    }
+
     /// Two moves in one second, or one without a time. Where nothing says which one was later, the
     /// place outside of a deleted group is the one both sides take.
     #[test]
@@ -3812,6 +3965,83 @@ mod merge_tests {
                     assert_eq!(merged.group(inner).unwrap().times.location_changed, outside_at);
                 }
             }
+        }
+    }
+
+    /// One device turns groups around, and the times do not say that of all of them.
+    /// The other device has done nothing, so there is nothing to refuse. What cannot be done
+    /// without the move nobody can rank stays as it is, with a warning.
+    #[test]
+    fn a_move_nobody_can_rank_makes_no_circle() {
+        let ambiguous = |dest: &Database, source: &Database| {
+            let mut merged = dest.clone();
+            let log = merged.merge(source).unwrap();
+            look_after(dest, source, &merged);
+            let groups = log.warnings.iter().map(|warning| match warning {
+                super::MergeWarning::AmbiguousGroupMove { group } => *group,
+                other => panic!("{:?}", other),
+            });
+            (merged, groups.collect::<std::collections::HashSet<_>>())
+        };
+        let parent = |db: &Database, id| db.group(id).unwrap().parent().unwrap().id();
+
+        for (before, after) in [([None, None], [20, 21]), ([second(10), second(10)], [10, 10])] {
+            let mut base = Database::new();
+            let root = base.root().id();
+            let deleted = new_group(&mut base, root, 1);
+            let above = new_group(&mut base, deleted, 1);
+            let below = new_group(&mut base, above, 1);
+            let between = new_group(&mut base, root, 1);
+            for (group, at) in [(above, before[0]), (below, before[1])] {
+                base.group_mut(group).unwrap().times.location_changed = at;
+            }
+            let mut turned = base.clone();
+            move_group(&mut turned, below, root, after[0]);
+            move_group(&mut turned, between, below, 22);
+            move_group(&mut turned, above, between, after[1]);
+            delete_group(&mut turned, deleted, 50);
+
+            let (merged, unranked) = ambiguous(&base, &turned);
+            assert!(unranked.len() == 2 && unranked.contains(&above) && unranked.contains(&below));
+            assert_eq!(parent(&merged, above), deleted);
+            assert_eq!(parent(&merged, below), above);
+            assert_eq!(parent(&merged, between), below, "that one has a time");
+            assert_eq!(merged.group(above).unwrap().times.location_changed, before[0]);
+            let (merged, unranked) = ambiguous(&turned, &base);
+            assert!(unranked.len() == 1 && unranked.contains(&below));
+            assert_eq!(parent(&merged, above), between);
+            assert!(merged.group(deleted).is_none());
+        }
+
+        // The other moves have a time, but one leads below the first group, and the next below that.
+        let mut base = Database::new();
+        let root = base.root().id();
+        let outer = new_group(&mut base, root, 1);
+        let above = new_group(&mut base, outer, 1);
+        let below = new_group(&mut base, above, 1);
+        base.group_mut(below).unwrap().times.location_changed = None;
+        let mut turned = base.clone();
+        move_group(&mut turned, below, root, 20);
+        move_group(&mut turned, above, below, 21);
+        move_group(&mut turned, outer, above, 22);
+        for (dest, source) in [(&base, &turned), (&turned, &base)] {
+            let (merged, unranked) = ambiguous(dest, source);
+            assert!(unranked.contains(&below));
+            for id in [outer, above, below] {
+                assert_eq!(parent(&merged, id), parent(dest, id));
+            }
+        }
+
+        // Two devices, and a time for each move: that is refused.
+        let mut base = Database::new();
+        let root = base.root().id();
+        let [one, two] = [(); 2].map(|()| new_group(&mut base, root, 1));
+        let [mut a, mut b] = [base.clone(), base];
+        move_group(&mut a, one, two, 20);
+        move_group(&mut b, two, one, 21);
+        for (dest, source) in [(&a, &b), (&b, &a)] {
+            let error = dest.clone().merge(source).unwrap_err();
+            assert!(matches!(error, super::MergeError::MoveGroupError(_)));
         }
     }
 
@@ -3868,14 +4098,101 @@ mod merge_tests {
         assert_eq!(dest.groups.len(), 1);
     }
 
+    /// What has happened to a group or an entry, whatever its times say.
+    #[derive(Clone, Copy, PartialEq)]
+    enum What {
+        /// Or made, or an entry moved.
+        Changed,
+        MovedGroup,
+        Deleted,
+    }
+
+    /// Everything that has happened to a copy of a vault, in order.
+    type Past = std::collections::BTreeMap<(i64, uuid::Uuid), What>;
+
+    /// Compare what a merge has left of `holder` with what has happened to the two. That says
+    /// nothing about how the merge comes to it.
+    fn compare_with_past(merged: &Database, holder: &Database, other: &Database, past: &Past, exact: bool) {
+        let last = |id: uuid::Uuid| {
+            let mut events = past.iter().rev().filter(|((_, of), _)| *of == id);
+            events.next().map(|((at, _), what)| (*at, *what))
+        };
+        let groups = holder.groups.keys().map(|id| id.uuid());
+        for id in groups.chain(holder.entries.keys().map(|id| id.uuid())) {
+            let there = |db: &Database| {
+                let entry = db.entries.contains_key(&EntryId::from_uuid(id));
+                entry || db.groups.contains_key(&GroupId::from_uuid(id))
+            };
+            if there(other) || !other.deleted_objects.contains_key(&id) {
+                continue;
+            }
+            // Deleted, and after that nothing has happened to it or to a group it stood in. A
+            // group can still be the way to something else.
+            let way = way_up(holder, id);
+            if way.iter().all(|id| matches!(last(*id), Some((_, What::Deleted)))) {
+                let group = merged.groups.get(&GroupId::from_uuid(id));
+                let way = group.is_some_and(|group| !group.entries.is_empty() || !group.groups.is_empty());
+                assert!(!there(merged) || way, "deleted, and there again");
+            }
+            // Changed or moved last, or moved along with a group the other side does not have. If
+            // it has the group, it has deleted what is in there on its own.
+            let unknown = way
+                .iter()
+                .take_while(|id| !other.groups.contains_key(&GroupId::from_uuid(**id)));
+            let latest = unknown.filter_map(|id| last(*id).map(|(at, what)| (at, *id, what)));
+            let latest = latest.max_by_key(|(at, of, _)| (*at, *of == id));
+            if let Some((_, of, what)) = latest.filter(|_| exact) {
+                if of == id && what != What::Deleted || what == What::MovedGroup {
+                    assert!(there(merged), "moved or changed last, and gone");
+                }
+            }
+        }
+    }
+
+    /// Merge two copies on both devices, and compare that with what has happened to them. `None` if
+    /// the devices need somebody to decide: `exact` times never do, unless both have moved groups.
+    fn merged_after(a: &(Database, Past), b: &(Database, Past), exact: bool) -> Option<(Database, Past)> {
+        let mut past = a.1.clone();
+        past.extend(&b.1);
+        let both = [(&a.0, &b.0), (&b.0, &a.0)].map(|(dest, source)| {
+            let mut merged = dest.clone();
+            merged.merge(source).map(|log| {
+                look_after(dest, source, &merged);
+                compare_with_past(&merged, dest, source, &past, exact);
+                compare_with_past(&merged, source, dest, &past, exact);
+                (merged, log.warnings.is_empty())
+            })
+        });
+        let [Ok((merged, clean)), Ok((_, clean_there))] = both else {
+            assert!(both.iter().all(|merged| merged.is_err()), "refused on one device");
+            let alone = |ours: &Past, theirs: &Past| {
+                let mut moves = ours.iter().filter(|(_, what)| **what == What::MovedGroup);
+                moves.all(|(event, _)| theirs.contains_key(event))
+            };
+            assert!(!alone(&a.1, &b.1) && !alone(&b.1, &a.1), "refused for one device");
+            return None;
+        };
+        assert_eq!(clean, clean_there, "a warning on one device");
+        let undecided = a.0.entries.iter().any(|(id, ours)| {
+            let theirs = b.0.entries.get(id).filter(|theirs| theirs.parent != ours.parent);
+            theirs.is_some_and(|theirs| theirs.times.location_changed == ours.times.location_changed)
+        });
+        if !clean || undecided {
+            assert!(!exact);
+            return None;
+        }
+        merged_both_ways(&a.0, &b.0);
+        Some((merged, past))
+    }
+
     /// Two devices and the file they share, with groups and entries added, changed, moved, put into
-    /// the recycle bin, taken out again and deleted for good in any order. [`merged`] looks after
-    /// every single merge: whatever one side has changed or moved after the other one deleted it is
-    /// still there.
+    /// the recycle bin, taken out again and deleted for good in any order. In every other round the
+    /// times of the moves are missing or rough. [`merged_after`] looks after every single merge.
     #[test]
-    fn no_entry_disappears_that_nobody_has_deleted() {
-        const ROUNDS: u64 = 400;
-        for round in 0..ROUNDS {
+    fn a_merge_does_what_has_happened_to_the_vault() {
+        // Among these is each of the cases above.
+        const ROUNDS: std::ops::Range<u64> = 5000..5400;
+        for round in ROUNDS {
             let mut state = (round + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
             let mut random = |below: usize| {
                 state ^= state << 13;
@@ -3883,80 +4200,126 @@ mod merge_tests {
                 state ^= state << 17;
                 (state >> 32) as usize % below
             };
-            let mut shared = Database::new();
-            let root = shared.root().id();
-            let bin = new_group(&mut shared, root, 0);
-            // In the order they were made. A group only moves into an older one: two moves that
-            // make a circle together are refused, and that is not what this is about.
+            let exact = round % 2 == 0;
+            let mut base = Database::new();
+            let root = base.root().id();
+            let bin = new_group(&mut base, root, 0);
             let mut groups = vec![root, bin];
             let mut entries = Vec::new();
-            let mut devices = [shared.clone(), shared.clone()];
-            for at in 1..10 + random(60) as i64 {
-                let device = &mut devices[random(2)];
+            for at in 1..5 {
+                let parent = groups[random(groups.len())];
+                groups.push(new_group(&mut base, parent, at));
+                entries.push(new_entry(&mut base, groups[random(groups.len())], at));
+            }
+            let mut copies = [(); 3].map(|()| (base.clone(), Past::new()));
+            for at in 5..10 + random(30) as i64 {
+                // In some rounds the other device hardly does anything.
+                let alone = round % 4 == 3;
+                let device = if alone {
+                    usize::from(random(6) == 0)
+                } else {
+                    random(2)
+                };
+                if random(8) == 0 {
+                    if let Some(merged) = merged_after(&copies[device], &copies[2], exact) {
+                        copies[device] = merged.clone();
+                        copies[2] = merged;
+                    }
+                    continue;
+                }
+                let (db, past) = &mut copies[device];
+                let before = db.clone();
                 let here: Vec<_> = groups
                     .iter()
                     .copied()
-                    .filter(|id| device.groups.contains_key(id))
+                    .filter(|id| db.groups.contains_key(id))
                     .collect();
-                let group = random(here.len());
-                let held: Vec<EntryId> = entries
+                let held: Vec<_> = entries
                     .iter()
                     .copied()
-                    .filter(|id| device.entries.contains_key(id))
+                    .filter(|id| db.entries.contains_key(id))
                     .collect();
-                let entry = (!held.is_empty()).then(|| held[random(held.len())]);
-                let entries_in_bin: Vec<EntryId> = held
-                    .iter()
-                    .copied()
-                    .filter(|id| device.entries[id].parent == bin)
-                    .collect();
-                let groups_in_bin: Vec<GroupId> = here
-                    .iter()
-                    .copied()
-                    .filter(|id| device.groups[id].parent == Some(bin))
-                    .collect();
-                match (random(18), entry) {
-                    (0 | 1, _) => {
-                        *device = merged(device, &shared).0;
-                        shared = device.clone();
+                let to = here[random(here.len())];
+                let group = here[random(here.len())];
+                let inside = group == root || way_up(db, to.uuid()).contains(&group.uuid());
+                // Mostly what is in the same group.
+                let near = held.iter().filter(|id| db.entries[*id].parent == group);
+                let near: Vec<_> = near.copied().collect();
+                let near = if near.is_empty() { &held } else { &near };
+                let entry = (!near.is_empty()).then(|| near[random(near.len())]);
+                let in_bin = |id: &&GroupId| db.groups[id].parent == Some(bin);
+                let groups_in_bin: Vec<_> = here.iter().filter(in_bin).copied().collect();
+                let in_bin = |id: &&EntryId| db.entries[id].parent == bin;
+                let entries_in_bin: Vec<_> = held.iter().filter(in_bin).copied().collect();
+                match (random(16), entry) {
+                    (0, _) => groups.push(new_group(db, to, at)),
+                    (1, _) => entries.push(new_entry(db, to, at)),
+                    (2, Some(entry)) => change(db, entry, at),
+                    (3 | 4, Some(entry)) => move_entry(db, entry, to, at),
+                    (5 | 6, Some(entry)) => delete_entry(db, entry, at),
+                    (7 | 8, _) if !inside => move_group(db, group, to, at),
+                    (9, _) if group != root => delete_group(db, group, at),
+                    (10, _) => db.group_mut(group).unwrap().times.last_modification = second(at),
+                    // A new group for what was in the old one.
+                    (11, _) => {
+                        let inside = db.groups[&group].entries.clone();
+                        let new = new_group(db, group, at);
+                        groups.push(new);
+                        inside.into_iter().for_each(|id| move_entry(db, id, new, at));
                     }
-                    (2 | 3, _) => groups.push(new_group(device, here[group], at)),
-                    (4 | 5, _) => entries.push(new_entry(device, here[group], at)),
-                    (6, Some(entry)) => change(device, entry, at),
-                    (7, Some(entry)) => move_entry(device, entry, here[group], at),
-                    (8, Some(entry)) => delete_entry(device, entry, at),
-                    (9, _) if group > 0 => move_group(device, here[group], here[random(group)], at),
-                    (10, _) if group > 0 => delete_group(device, here[group], at),
-                    (11, _) if group > 0 => {
-                        device.group_mut(here[group]).unwrap().times.last_modification = second(at);
-                    }
-                    (12, Some(entry)) if here.contains(&bin) => move_entry(device, entry, bin, at),
-                    (13, _) if here[group] != bin && group > 0 && here.contains(&bin) => {
-                        move_group(device, here[group], bin, at);
-                    }
-                    (14, _) => {
-                        entries_in_bin.iter().for_each(|id| delete_entry(device, *id, at));
-                        groups_in_bin.iter().for_each(|id| delete_group(device, *id, at));
-                    }
-                    (15, _) if !entries_in_bin.is_empty() => {
-                        let entry = entries_in_bin[random(entries_in_bin.len())];
-                        move_entry(device, entry, root, at);
-                        if random(2) == 0 {
-                            device.entry_mut(entry).unwrap().times.last_modification = second(at);
+                    // Into the recycle bin, out of it, and what is in it for good.
+                    (12, _) if group != root && here.contains(&bin) => {
+                        if !way_up(db, bin.uuid()).contains(&group.uuid()) {
+                            move_group(db, group, bin, at);
                         }
                     }
-                    (16 | 17, _) if !groups_in_bin.is_empty() => {
-                        let group = groups_in_bin[random(groups_in_bin.len())];
-                        move_group(device, group, root, at);
-                        if random(2) == 0 {
-                            device.group_mut(group).unwrap().times.last_modification = second(at);
-                        }
+                    (13, _) => {
+                        groups_in_bin.iter().for_each(|id| delete_group(db, *id, at));
+                        entries_in_bin.iter().for_each(|id| delete_entry(db, *id, at));
+                    }
+                    (14 | 15, _) if !groups_in_bin.is_empty() => {
+                        move_group(db, groups_in_bin[random(groups_in_bin.len())], root, at);
+                    }
+                    (14, _) if !entries_in_bin.is_empty() => {
+                        move_entry(db, entries_in_bin[random(entries_in_bin.len())], root, at);
                     }
                     _ => {}
                 }
+                note(past, &before, db, at);
+                if !exact {
+                    let rough = [None, second(at / 4 * 4)][random(4).min(1)];
+                    let entries = db.entries.values_mut().map(|entry| &mut entry.times);
+                    for times in entries.chain(db.groups.values_mut().map(|group| &mut group.times)) {
+                        if times.location_changed == second(at) {
+                            times.location_changed = rough;
+                        }
+                    }
+                }
             }
-            let [a, b] = &devices;
-            merged_both_ways(a, b);
+            let [a, b, _] = &copies;
+            merged_after(a, b, exact);
+        }
+    }
+
+    /// Put into `past` what has happened between two states of one copy. A group that was moved to
+    /// where it stood was moved as well.
+    fn note(past: &mut Past, before: &Database, after: &Database, at: i64) {
+        for (id, entry) in &after.entries {
+            if before.entries.get(id) != Some(entry) {
+                past.insert((at, id.uuid()), What::Changed);
+            }
+        }
+        for (id, group) in &after.groups {
+            let old = before.groups.get(id).map(|group| &group.times);
+            if old.is_some_and(|old| old.location_changed != group.times.location_changed) {
+                past.insert((at, id.uuid()), What::MovedGroup);
+            } else if old != Some(&group.times) {
+                past.insert((at, id.uuid()), What::Changed);
+            }
+        }
+        let gone = after.deleted_objects.keys();
+        for id in gone.filter(|id| !before.deleted_objects.contains_key(id)) {
+            past.insert((at, *id), What::Deleted);
         }
     }
 
