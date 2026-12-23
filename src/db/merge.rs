@@ -209,16 +209,19 @@ impl Database {
             }
             None => other,
         };
+        // An entry both sides hold unchanged must not look like two versions
+        // of one time because the same contents have two numbers here.
+        self.share_equal_attachments();
         merge_groups(self, source, &mut log)?;
         adopt_orphan_tombstones(self, source);
         merge_meta(self, source);
         // The merge copies icon *references* from source onto destination
-        // objects. Copy the images those references point at before the
-        // reference index is rebuilt, or the destination ends up with
+        // objects. Copy the images those references point at before unused
+        // ones go, or the destination ends up with
         // CustomIconUUIDs no client can resolve.
         adopt_source_custom_icons(self, source);
         merge_custom_icon_metadata(self, source);
-        rebuild_attachment_references(self);
+        self.drop_unused_attachments();
         self.prune_unused_custom_icons();
 
         Ok(log)
@@ -269,7 +272,6 @@ fn remap_attachment_map(
                     id,
                     Attachment {
                         id,
-                        entries: HashSet::new(),
                         data: source_attachment.data.clone(),
                     },
                 );
@@ -278,39 +280,6 @@ fn remap_attachment_map(
         *source_id = dest_id;
     }
     Ok(())
-}
-
-/// Entry attachment maps are authoritative. Rebuild the inverse reference
-/// index after merge and drop blobs that no current or historical entry uses.
-fn rebuild_attachment_references(db: &mut Database) {
-    let mut references: HashMap<AttachmentId, HashSet<(EntryId, Option<usize>)>> = HashMap::new();
-    for (&entry_id, entry) in &db.entries {
-        for &attachment_id in entry.attachments.values() {
-            references
-                .entry(attachment_id)
-                .or_default()
-                .insert((entry_id, None));
-        }
-        if let Some(history) = &entry.history {
-            for (index, historical) in history.entries.iter().enumerate() {
-                for &attachment_id in historical.attachments.values() {
-                    references
-                        .entry(attachment_id)
-                        .or_default()
-                        .insert((entry_id, Some(index)));
-                }
-            }
-        }
-    }
-
-    db.attachments
-        .retain(|id, attachment| match references.remove(id) {
-            Some(entries) => {
-                attachment.entries = entries;
-                true
-            }
-            None => false,
-        });
 }
 
 /// Copy every custom icon the merged destination now references but does not

@@ -159,6 +159,7 @@ impl Entry {
     #[cfg(feature = "save_kdbx4")]
     pub(crate) fn db_to_xml(
         db: crate::db::EntryRef,
+        places: &super::AttachmentPlaces,
         inner_encryptor: &mut dyn Cipher,
     ) -> Result<Self, CryptographyError> {
         let (icon_id, custom_icon_uuid) = match db.icon {
@@ -192,17 +193,18 @@ impl Entry {
 
         let mut binary_fields = Vec::with_capacity(db.attachments.len());
         for (key, attachment) in &db.attachments {
-            binary_fields.push(BinaryField {
-                key: key.clone(),
-                value: BinaryValue {
-                    value_ref: attachment.id(),
-                },
-            });
+            // One without contents would name those of another.
+            if let Some(&value_ref) = places.get(attachment) {
+                binary_fields.push(BinaryField {
+                    key: key.clone(),
+                    value: BinaryValue { value_ref },
+                });
+            }
         }
 
         let history = if let Some(h) = db.history.as_ref() {
             let entries = (0..h.entries.len())
-                .map(|i| Entry::db_to_xml(db.historical(i).unwrap(), inner_encryptor))
+                .map(|i| Entry::db_to_xml(db.historical(i).unwrap(), places, inner_encryptor))
                 .collect::<Result<Vec<_>, CryptographyError>>()?;
 
             Some(History { entries })

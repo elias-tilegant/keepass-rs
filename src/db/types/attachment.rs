@@ -1,10 +1,12 @@
+#[cfg(feature = "_merge")]
+use std::collections::HashMap;
 use std::{
     collections::HashSet,
     ops::{Deref, DerefMut},
 };
 
 use crate::{
-    db::{EntryId, EntryMut, EntryRef, Value},
+    db::{Entry, EntryId, EntryMut, EntryRef, Value},
     Database,
 };
 
@@ -41,14 +43,13 @@ impl std::fmt::Display for AttachmentId {
 ///
 /// Both header attachments (KDBX4-style) and XML attachments (KDBX3-style) will be converted to
 /// this format when parsing.
+///
+/// Which entries refer to it is not kept here: the attachment maps of the entries and of their
+/// earlier versions say so, and nothing else does.
 #[derive(Debug, PartialEq, Eq, Clone)]
 #[cfg_attr(feature = "serialization", derive(serde::Serialize))]
 pub struct Attachment {
     pub(crate) id: AttachmentId,
-
-    /// The entries that reference this attachment, along with the history index of the entry
-    /// version that references it (if applicable).
-    pub(crate) entries: HashSet<(EntryId, Option<usize>)>,
 
     /// The binary data of the attachment.
     pub data: Value<Vec<u8>>,
@@ -74,6 +75,92 @@ impl DerefMut for Attachment {
     }
 }
 
+/// The versions of an entry that hold an attachment under any name: `None` for the entry as it is
+/// now, the place in the history for an earlier version.
+fn versions_with(entry: &Entry, id: AttachmentId) -> impl Iterator<Item = Option<usize>> + '_ {
+    let earlier = entry.history.iter().flat_map(|history| history.entries.iter());
+    std::iter::once((None, entry))
+        .chain(earlier.enumerate().map(|(at, version)| (Some(at), version)))
+        .filter(move |(_, version)| version.attachments.values().any(|held| *held == id))
+        .map(|(at, _)| at)
+}
+
+impl Database {
+    fn references_to(
+        &self,
+        id: AttachmentId,
+        include_historical: bool,
+    ) -> impl Iterator<Item = (EntryId, Option<usize>)> + '_ {
+        self.entries
+            .iter()
+            .flat_map(move |(&entry_id, entry)| versions_with(entry, id).map(move |at| (entry_id, at)))
+            .filter(move |(_, at)| include_historical || at.is_none())
+    }
+
+    /// The attachments that an entry or an earlier version of one refers to, from the lowest
+    /// number to the highest.
+    pub(crate) fn attachments_in_use(&self) -> Vec<AttachmentId> {
+        let mut in_use: HashSet<AttachmentId> = HashSet::new();
+        for entry in self.entries.values() {
+            in_use.extend(entry.attachments.values());
+            for version in entry.history.iter().flat_map(|history| &history.entries) {
+                in_use.extend(version.attachments.values());
+            }
+        }
+        let mut in_use: Vec<AttachmentId> = in_use
+            .into_iter()
+            .filter(|id| self.attachments.contains_key(id))
+            .collect();
+        in_use.sort_unstable_by_key(AttachmentId::id);
+        in_use
+    }
+
+    /// Drop the attachments nobody refers to any more.
+    pub(crate) fn drop_unused_attachments(&mut self) {
+        if self.attachments.is_empty() {
+            return;
+        }
+        let in_use: HashSet<AttachmentId> = self.attachments_in_use().into_iter().collect();
+        self.attachments.retain(|id, _| in_use.contains(id));
+    }
+
+    /// Let everyone who refers to one of several equal attachments refer to the first of them.
+    /// Other programs write equal contents once, so two databases can only agree on a number when
+    /// the contents have one each.
+    ///
+    /// [Database::merge] begins with this. Call it before, if you hold on to entries or histories
+    /// of the database across the merge: their numbers may be gone after it.
+    #[cfg(feature = "_merge")]
+    pub fn share_equal_attachments(&mut self) {
+        let mut ids: Vec<AttachmentId> = self.attachments.keys().copied().collect();
+        ids.sort_unstable_by_key(AttachmentId::id);
+        let mut kept: Vec<AttachmentId> = Vec::new();
+        let mut shared: HashMap<AttachmentId, AttachmentId> = HashMap::new();
+        for id in ids {
+            let data = &self.attachments[&id].data;
+            match kept.iter().find(|first| self.attachments[first].data == *data) {
+                Some(first) => {
+                    shared.insert(id, *first);
+                }
+                None => kept.push(id),
+            }
+        }
+        if shared.is_empty() {
+            return;
+        }
+        for entry in self.entries.values_mut() {
+            let earlier = entry.history.iter_mut().flat_map(|history| &mut history.entries);
+            for id in earlier
+                .flat_map(|version| version.attachments.values_mut())
+                .chain(entry.attachments.values_mut())
+            {
+                *id = shared.get(id).copied().unwrap_or(*id);
+            }
+        }
+        self.attachments.retain(|id, _| !shared.contains_key(id));
+    }
+}
+
 /// An immutable reference to an [Attachment]. Implements [Deref] to [&Attachment][Attachment]
 pub struct AttachmentRef<'a> {
     database: &'a Database,
@@ -95,13 +182,9 @@ impl AttachmentRef<'_> {
     /// attachment. If `include_historical` is true, also returns old versions of entries that
     /// reference this attachment, even if they have been modified to no longer reference it.
     pub fn entries(&self, include_historical: bool) -> impl Iterator<Item = EntryRef<'_>> {
-        self.entries.iter().filter_map(move |&(id, history_index)| {
-            if !include_historical && history_index.is_some() {
-                return None;
-            }
-
-            Some(EntryRef::new_historical(self.database, id, history_index))
-        })
+        self.database
+            .references_to(self.id, include_historical)
+            .map(move |(id, history_index)| EntryRef::new_historical(self.database, id, history_index))
     }
 }
 
@@ -156,12 +239,8 @@ impl AttachmentMut<'_> {
     where
         F: FnMut(EntryMut<'_>),
     {
-        let entries: Vec<(EntryId, Option<usize>)> = self.entries.iter().copied().collect();
-        for (id, history_index) in entries {
-            if !include_historical && history_index.is_some() {
-                continue;
-            }
-
+        let references: Vec<_> = self.database.references_to(self.id, include_historical).collect();
+        for (id, history_index) in references {
             f(EntryMut::new_historical(self.database, id, history_index));
         }
     }

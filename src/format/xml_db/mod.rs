@@ -15,7 +15,7 @@ pub mod timestamp;
 use serde::{Deserialize, Serialize, Serializer};
 
 use base64::{engine::general_purpose as base64_engine, Engine as _};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -47,26 +47,27 @@ pub enum ParseXmlError {
     Unprotect(#[from] UnprotectError),
 }
 
+/// Where the contents of each attachment stand in the file that is being written.
+#[cfg(feature = "save_kdbx4")]
+pub(crate) type AttachmentPlaces = HashMap<crate::db::AttachmentId, usize>;
+
 #[cfg(feature = "save_kdbx4")]
 #[allow(clippy::type_complexity)]
 pub fn to_xml(
     db: &crate::db::Database,
     inner_encryptor: &mut dyn Cipher,
 ) -> Result<(Vec<u8>, Vec<crate::db::Value<Vec<u8>>>), DatabaseSaveError> {
-    let kdbx = KeePassFile::db_to_xml(db, inner_encryptor)?;
+    // An attachment has no number of its own in the file. The place where its contents stand is
+    // its number there, so the entries have to name that place and not the number it has here.
+    let in_use = db.attachments_in_use();
+    let places: AttachmentPlaces = in_use.iter().copied().zip(0..).collect();
+
+    let kdbx = KeePassFile::db_to_xml(db, &places, inner_encryptor)?;
     let xml = quick_xml::se::to_string_with_root("KeePassFile", &kdbx)?
         .as_bytes()
         .to_vec();
 
-    let mut attachments: Vec<(usize, Value<Vec<u8>>)> = db
-        .attachments
-        .iter()
-        .map(|(id, attachment)| (id.id(), attachment.data.clone()))
-        .collect();
-
-    attachments.sort_by_key(|(id, _)| *id);
-
-    let attachments = attachments.into_iter().map(|(_, data)| data).collect();
+    let attachments = in_use.iter().map(|id| db.attachments[id].data.clone()).collect();
 
     Ok((xml, attachments))
 }
@@ -93,7 +94,6 @@ impl KeePassFile {
         for (i, header_attachment) in header_attachments.iter().enumerate() {
             let attachment = crate::db::Attachment {
                 id: crate::db::AttachmentId::new(i),
-                entries: HashSet::new(),
                 data: header_attachment.clone(),
             };
             attachments.insert(attachment.id, attachment);
@@ -102,17 +102,11 @@ impl KeePassFile {
         // convert XML attachments (KDBX3-style) to database attachments
         if let Some(binaries) = self.meta.binaries.take() {
             for binary in binaries.binaries {
-                let id = crate::db::AttachmentId::next_free(&db);
+                // The number the entries refer to it by.
+                let id = crate::db::AttachmentId::new(binary.id);
                 let data = binary.xml_to_db(inner_decryptor)?;
 
-                attachments.insert(
-                    id,
-                    crate::db::Attachment {
-                        id,
-                        entries: HashSet::new(),
-                        data,
-                    },
-                );
+                attachments.insert(id, crate::db::Attachment { id, data });
             }
         }
 
@@ -157,10 +151,14 @@ impl KeePassFile {
 
     /// Convert from database representation to XML representation.
     #[cfg(feature = "save_kdbx4")]
-    fn db_to_xml(db: &crate::db::Database, inner_cipher: &mut dyn Cipher) -> Result<Self, CryptographyError> {
+    fn db_to_xml(
+        db: &crate::db::Database,
+        places: &AttachmentPlaces,
+        inner_cipher: &mut dyn Cipher,
+    ) -> Result<Self, CryptographyError> {
         use crate::format::xml_db::meta::Icon;
 
-        let group = Group::db_to_xml(db.root(), inner_cipher)?;
+        let group = Group::db_to_xml(db.root(), places, inner_cipher)?;
 
         let mut meta: Meta = db.meta.clone().into();
         meta.custom_icons.get_or_insert_default().icons =
@@ -283,5 +281,35 @@ mod tests {
         ]));
         let serialized = quick_xml::se::to_string(&Test(uuid)).unwrap();
         assert_eq!(serialized, "<Test>AAECAwQFBgcICQoLDA0ODw==</Test>");
+    }
+
+    /// KDBX 3 gives every attachment a number, in any order and with gaps.
+    #[test]
+    fn entries_get_the_kdbx3_attachments_they_name() {
+        let binary = |id, contents: &str| {
+            let contents = base64_engine::STANDARD.encode(contents);
+            format!(r#"<Binary ID="{id}">{contents}</Binary>"#)
+        };
+        let entry = |uuid, id| {
+            format!(
+                r#"<Entry><UUID>{uuid}</UUID><Binary><Key>scan.pdf</Key><Value Ref="{id}"/></Binary></Entry>"#
+            )
+        };
+        let xml = format!(
+            "<KeePassFile><Meta><Binaries>{}{}</Binaries></Meta><Root><Group>\
+             <UUID>AAECAwQFBgcICQoLDA0ODw==</UUID><Name>Root</Name>{}{}</Group></Root></KeePassFile>",
+            binary(4, "four"),
+            binary(1, "one"),
+            entry("AQECAwQFBgcICQoLDA0ODw==", 1),
+            entry("BAECAwQFBgcICQoLDA0ODw==", 4),
+        );
+        let mut cipher = crate::crypt::ciphers::PlainCipher::new(&[]).unwrap();
+        let db = parse_xml(xml.as_bytes(), &[], &mut cipher).unwrap();
+        let mut held: Vec<_> = db
+            .iter_all_entries()
+            .map(|entry| entry.attachment_by_name("scan.pdf").unwrap().data.get().clone())
+            .collect();
+        held.sort();
+        assert_eq!(held, [b"four".to_vec(), b"one".to_vec()]);
     }
 }
