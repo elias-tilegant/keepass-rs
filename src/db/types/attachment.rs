@@ -59,6 +59,12 @@ impl Attachment {
     pub fn id(&self) -> AttachmentId {
         self.id
     }
+
+    /// What makes two attachments equal, to look one up by.
+    #[cfg(feature = "_merge")]
+    pub(crate) fn contents(&self) -> (bool, &[u8]) {
+        (self.data.is_protected(), self.data.get())
+    }
 }
 
 impl Deref for Attachment {
@@ -134,15 +140,12 @@ impl Database {
     pub fn share_equal_attachments(&mut self) {
         let mut ids: Vec<AttachmentId> = self.attachments.keys().copied().collect();
         ids.sort_unstable_by_key(AttachmentId::id);
-        let mut kept: Vec<AttachmentId> = Vec::new();
+        let mut first_with: HashMap<(bool, &[u8]), AttachmentId> = HashMap::new();
         let mut shared: HashMap<AttachmentId, AttachmentId> = HashMap::new();
         for id in ids {
-            let data = &self.attachments[&id].data;
-            match kept.iter().find(|first| self.attachments[first].data == *data) {
-                Some(first) => {
-                    shared.insert(id, *first);
-                }
-                None => kept.push(id),
+            let first = *first_with.entry(self.attachments[&id].contents()).or_insert(id);
+            if first != id {
+                shared.insert(id, first);
             }
         }
         if shared.is_empty() {

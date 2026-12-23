@@ -14,19 +14,15 @@ fn through_the_file(db: &Database) -> Database {
 }
 
 /// One entry per item, each with that file, as it comes out of a file.
-fn vault(files: &[&str]) -> (Database, Vec<EntryId>) {
+fn vault<const N: usize>(files: &[&str; N]) -> (Database, [EntryId; N]) {
     let mut db = Database::new();
-    let ids = files
-        .iter()
-        .enumerate()
-        .map(|(at, contents)| {
-            let mut root = db.root_mut();
-            let mut entry = root.add_entry();
-            entry.set_unprotected(fields::TITLE, format!("Entry {at}"));
-            entry.add_attachment("scan.pdf", Value::unprotected(contents.as_bytes().to_vec()));
-            entry.id()
-        })
-        .collect();
+    let ids = files.map(|contents| {
+        let mut root = db.root_mut();
+        let mut entry = root.add_entry();
+        entry.set_unprotected(fields::TITLE, contents);
+        entry.add_attachment("scan.pdf", Value::unprotected(contents.as_bytes().to_vec()));
+        entry.id()
+    });
     (through_the_file(&db), ids)
 }
 
@@ -182,5 +178,50 @@ fn a_vault_with_the_same_contents_twice_merges() {
         }
         let entry = here.entry(ids[changed]).expect("entry");
         assert_eq!(entry.get(fields::NOTES), Some("changed"));
+    }
+}
+
+/// The same bytes once as a secret and once not are two attachments. Sharing
+/// them would take the protection from one.
+#[cfg(feature = "_merge")]
+#[test]
+fn a_merge_keeps_protected_contents_protected() {
+    let (mut here, ids) = vault(&["same", "other"]);
+    here.entry_mut(ids[1])
+        .expect("entry")
+        .add_attachment("scan.pdf", Value::protected(b"same".to_vec()));
+    let there = here.clone();
+    here.merge(&there).expect("merges");
+    let here = through_the_file(&here);
+    let protected = |id| {
+        let entry = here.entry(id).expect("entry");
+        let attachment = entry.attachment_by_name("scan.pdf").expect("its file");
+        attachment.data.is_protected()
+    };
+    assert_eq!(ids.map(protected), [false, true]);
+}
+
+/// Each side gets a file the other has never seen, under the same number.
+#[cfg(feature = "_merge")]
+#[test]
+fn files_added_on_both_sides_stay_apart() {
+    let (mut here, ids) = vault(&["a", "b"]);
+    let mut there = here.clone();
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    for (db, id, contents) in [(&mut here, ids[0], "here"), (&mut there, ids[1], "there")] {
+        db.entry_mut(id).expect("entry").edit_tracking(|entry| {
+            let data = Value::unprotected(contents.as_bytes().to_vec());
+            entry.add_attachment("new.pdf", data);
+        });
+    }
+    for (one, other) in [(&here, &there), (&there, &here)] {
+        let mut merged = one.clone();
+        merged.merge(other).expect("merges");
+        let merged = through_the_file(&merged);
+        assert_eq!(merged.num_attachments(), 4);
+        assert_eq!(file(&merged, ids[0], "new.pdf").as_deref(), Some("here"));
+        assert_eq!(file(&merged, ids[1], "new.pdf").as_deref(), Some("there"));
+        assert_eq!(scan(&merged, ids[0]).as_deref(), Some("a"));
+        assert_eq!(scan(&merged, ids[1]).as_deref(), Some("b"));
     }
 }

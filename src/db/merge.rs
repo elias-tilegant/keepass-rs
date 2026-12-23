@@ -228,58 +228,69 @@ impl Database {
     }
 }
 
-/// Clone an entry from another database and translate every database-local
-/// attachment ID (including historical versions) into the destination's ID
-/// space. Equal attachment values are shared; new values are copied once.
-fn import_entry(dest_db: &mut Database, source_db: &Database, source: &Entry) -> Result<Entry, MergeError> {
-    let mut imported = source.clone();
-    remap_entry_attachments(dest_db, source_db, &mut imported)?;
-    Ok(imported)
+/// The numbers of the source's attachments in the destination.
+///
+/// Every entry of the source comes across with all its earlier versions, and most of them hold an
+/// attachment both sides have. So its contents are read once for each merge.
+struct AttachmentNumbers<'a> {
+    source: &'a Database,
+    in_dest: HashMap<AttachmentId, AttachmentId>,
 }
 
-fn remap_entry_attachments(
-    dest_db: &mut Database,
-    source_db: &Database,
-    entry: &mut Entry,
-) -> Result<(), MergeError> {
-    remap_attachment_map(dest_db, source_db, &mut entry.attachments)?;
-    if let Some(history) = entry.history.as_mut() {
-        for historical in &mut history.entries {
-            remap_attachment_map(dest_db, source_db, &mut historical.attachments)?;
+impl<'a> AttachmentNumbers<'a> {
+    fn new(dest: &Database, source: &'a Database) -> Self {
+        let held: HashMap<_, _> = dest
+            .attachments
+            .values()
+            .map(|attachment| (attachment.contents(), attachment.id()))
+            .collect();
+        let in_dest = source
+            .attachments
+            .values()
+            .filter_map(|attachment| Some((attachment.id(), *held.get(&attachment.contents())?)))
+            .collect();
+        AttachmentNumbers { source, in_dest }
+    }
+
+    /// The number of an attachment in the destination, which gets the contents if it has none
+    /// like them.
+    fn translate(&mut self, dest: &mut Database, id: AttachmentId) -> Result<AttachmentId, MergeError> {
+        let attachment = self.source.attachments.get(&id);
+        let attachment = attachment.ok_or(MergeError::AttachmentNotFound(id))?;
+        // One the destination had can be gone by now, with the last entry that held it.
+        if let Some(known) = self.in_dest.get(&id) {
+            if dest.attachments.contains_key(known) {
+                return Ok(*known);
+            }
         }
+        let new = AttachmentId::next_free(dest);
+        let data = attachment.data.clone();
+        dest.attachments.insert(new, Attachment { id: new, data });
+        // Equal contents can have several numbers in the source.
+        for other in self.source.attachments.values() {
+            if other.data == attachment.data {
+                self.in_dest.insert(other.id(), new);
+            }
+        }
+        Ok(new)
     }
-    Ok(())
-}
 
-fn remap_attachment_map(
-    dest_db: &mut Database,
-    source_db: &Database,
-    attachments: &mut HashMap<String, AttachmentId>,
-) -> Result<(), MergeError> {
-    for source_id in attachments.values_mut() {
-        let source_attachment = source_db
-            .attachments
-            .get(source_id)
-            .ok_or(MergeError::AttachmentNotFound(*source_id))?;
-
-        let dest_id = dest_db
-            .attachments
-            .iter()
-            .find_map(|(id, attachment)| (attachment.data == source_attachment.data).then_some(*id))
-            .unwrap_or_else(|| {
-                let id = AttachmentId::next_free(dest_db);
-                dest_db.attachments.insert(
-                    id,
-                    Attachment {
-                        id,
-                        data: source_attachment.data.clone(),
-                    },
-                );
-                id
-            });
-        *source_id = dest_id;
+    /// Clone an entry of the source with its earlier versions, all of them with the numbers of
+    /// the destination.
+    fn import(&mut self, dest: &mut Database, source: &Entry) -> Result<Entry, MergeError> {
+        let mut imported = source.clone();
+        let earlier = imported
+            .history
+            .iter_mut()
+            .flat_map(|history| &mut history.entries);
+        for id in earlier
+            .flat_map(|version| version.attachments.values_mut())
+            .chain(imported.attachments.values_mut())
+        {
+            *id = self.translate(dest, *id)?;
+        }
+        Ok(imported)
     }
-    Ok(())
 }
 
 /// Copy every custom icon the merged destination now references but does not
@@ -960,6 +971,7 @@ fn merge_groups(dest_db: &mut Database, source_db: &Database, log: &mut MergeLog
 fn merge_entries(dest_db: &mut Database, source_db: &Database, log: &mut MergeLog) -> Result<(), MergeError> {
     let dest_entries = dest_db.entries.keys().cloned().collect::<HashSet<_>>();
     let source_entries = source_db.entries.keys().cloned().collect::<HashSet<_>>();
+    let mut attachment_numbers = AttachmentNumbers::new(dest_db, source_db);
 
     // Handle entries that exist only in source and might need to be added.
     for &id in source_entries.difference(&dest_entries) {
@@ -1009,7 +1021,7 @@ fn merge_entries(dest_db: &mut Database, source_db: &Database, log: &mut MergeLo
             continue;
         }
 
-        let imported = import_entry(dest_db, source_db, &source_entry)?;
+        let imported = attachment_numbers.import(dest_db, &source_entry)?;
         let mut parent = dest_db.group_mut(parent_id).expect("parent checked above");
         let mut entry = parent.add_entry_with_id(id);
         *entry = imported;
@@ -1053,7 +1065,7 @@ fn merge_entries(dest_db: &mut Database, source_db: &Database, log: &mut MergeLo
     for &id in dest_entries.intersection(&source_entries) {
         #[allow(clippy::unwrap_used)] // id is guaranteed to exist in source
         let source_entry = source_db.entry(id).unwrap();
-        let source_entry = import_entry(dest_db, source_db, &source_entry)?;
+        let source_entry = attachment_numbers.import(dest_db, &source_entry)?;
 
         #[allow(clippy::unwrap_used)] // id is guaranteed to exist in both dest and source
         let mut dest_entry = dest_db.entry_mut(id).unwrap();
@@ -1106,7 +1118,7 @@ fn merge_entries(dest_db: &mut Database, source_db: &Database, log: &mut MergeLo
         });
 
         if dest_last_modification == source_last_modification {
-            // `source_entry` came through `import_entry`, which translates
+            // `source_entry` came through `AttachmentNumbers::import`, which translates
             // attachment ids and nothing else, so its icon reference still
             // resolves against the source database.
             let dest_ref = dest_entry.as_ref();
@@ -1405,6 +1417,8 @@ fn have_entries_diverged(a: &Entry, a_db: &Database, b: &Entry, b_db: &Database)
     b.times = comparable_times(&b.times);
     b.history = None;
     b.icon = None;
+    // Where an entry stands has a time of its own, and the merge has dealt with it before.
+    b.parent = a.parent;
 
     !a.eq(&b)
 }
@@ -4266,6 +4280,28 @@ mod merge_tests {
             .expect("destination attachment must survive in history");
         let old_id = old_version.attachments["old.bin"];
         assert_eq!(destination_db.attachment(old_id).unwrap().data.get(), &[1, 1, 1]);
+    }
+
+    /// KeePassXC moves an entry without a new modification time, and an old
+    /// file can lack the time of the move. The folder is no other version of
+    /// the entry then, whichever side merges.
+    #[test]
+    fn merge_does_not_take_another_group_for_another_version() {
+        let mut moved = create_test_database();
+        let stayed = moved.clone();
+        moved.entry_mut(ENTRY1_ID).unwrap().move_to(GROUP2_ID).unwrap();
+        moved.entry_mut(ENTRY1_ID).unwrap().times.location_changed = Some(Times::now());
+        let mut undated = stayed.clone();
+        undated.entry_mut(ENTRY1_ID).unwrap().times.location_changed = None;
+        for (mut dest, source) in [(moved.clone(), undated.clone()), (undated, moved)] {
+            let group = dest.entry(ENTRY1_ID).unwrap().parent().id();
+            let log = dest.merge(&source).unwrap();
+            assert_eq!(dest.entry(ENTRY1_ID).unwrap().parent().id(), group);
+            assert!(matches!(
+                log.warnings.as_slice(),
+                [super::MergeWarning::AmbiguousEntryMove { entry: ENTRY1_ID }]
+            ));
+        }
     }
 
     #[test]
