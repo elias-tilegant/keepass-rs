@@ -374,21 +374,30 @@ fn adopt_source_custom_icons(dest_db: &mut Database, source_db: &Database) {
 /// object could then resurrect it on its next sync. A tombstone is the only
 /// evidence that a deletion happened at all.
 ///
-/// An object the destination still holds is left alone: the loops above
-/// already decided that case, including the re-created-after-deletion one.
+/// What the destination still holds has outlived its deletion: the loops above
+/// already decided that case. So it has no tombstone afterwards, on either
+/// side, or two copies of the same content would differ in it for good.
 fn adopt_orphan_tombstones(dest_db: &mut Database, source_db: &Database) {
+    let Database {
+        entries,
+        groups,
+        deleted_objects,
+        ..
+    } = dest_db;
+    let still_present = |uuid: &uuid::Uuid| {
+        entries.contains_key(&EntryId::from_uuid(*uuid)) || groups.contains_key(&GroupId::from_uuid(*uuid))
+    };
+    deleted_objects.retain(|uuid, _| !still_present(uuid));
     for (&uuid, &deletion_time) in &source_db.deleted_objects {
-        let still_present = dest_db.entries.contains_key(&EntryId::from_uuid(uuid))
-            || dest_db.groups.contains_key(&GroupId::from_uuid(uuid));
-        if still_present {
+        if still_present(&uuid) {
             continue;
         }
-        match dest_db.deleted_objects.get(&uuid) {
+        match deleted_objects.get(&uuid) {
             // Keep the later record: the same object can be deleted, restored
             // elsewhere and deleted again.
             Some(&existing) if existing >= deletion_time => {}
             _ => {
-                dest_db.deleted_objects.insert(uuid, deletion_time);
+                deleted_objects.insert(uuid, deletion_time);
             }
         }
     }
@@ -632,113 +641,45 @@ fn referenced_custom_icons(db: &Database) -> HashSet<CustomIconId> {
     referenced
 }
 
-/// The last time anything in each group, or anywhere below it, was touched.
+/// Whether an object one side holds goes because the other side has deleted it for good.
 ///
-/// It is what decides whether a deletion arriving from the other side is
-/// still current, and the deletion loops ask it for every tombstoned group.
-/// Looking at direct children only meant a group was removed together with a
-/// grandchild written after the deletion, and that entry was gone with
-/// nothing logged: the deletion could not have known about it.
-///
-/// Computed for the whole database in one pass rather than per group. Walking
-/// each subtree on demand re-walked the same groups, so a deleted chain of n
-/// cost n(n+1)/2, and the recursion went n deep on a file whose depth nobody
-/// here controls.
-fn subtree_last_updates(db: &Database) -> HashMap<GroupId, Option<NaiveDateTime>> {
-    // Leaves upward over the flat map rather than a walk from the root: the
-    // callers ask about every group the map holds, and a group whose parent
-    // chain is broken would otherwise be answered with nothing at all, which
-    // lets a tombstone delete a branch written after the deletion.
-    let mut children_left: HashMap<GroupId, usize> = db.groups.keys().map(|id| (*id, 0)).collect();
-    for group in db.groups.values() {
-        if let Some(parent) = group.parent {
-            *children_left.entry(parent).or_insert(0) += 1;
-        }
+/// Not if it was changed after that. And a deletion without a time says less than a change with
+/// one, whichever side it comes from.
+fn deletion_holds(deleted: Option<NaiveDateTime>, times: &Times) -> bool {
+    let changed = times.last_modification.or(times.location_changed);
+    match (deleted, changed) {
+        (Some(deleted), Some(changed)) => deleted >= changed,
+        (None, Some(_)) => false,
+        (_, None) => true,
     }
+}
 
-    let mut last: HashMap<GroupId, Option<NaiveDateTime>> = HashMap::with_capacity(db.groups.len());
-    let mut ready: Vec<GroupId> = children_left
-        .iter()
-        .filter(|(_, remaining)| **remaining == 0)
-        .map(|(id, _)| *id)
-        .collect();
-    while let Some(id) = ready.pop() {
-        let Some(group) = db.groups.get(&id) else {
-            continue;
-        };
-        let own = group.times.last_modification.or(group.times.location_changed);
-        let entries = group.entries.iter().filter_map(|entry| {
-            db.entries
-                .get(entry)
-                .and_then(|e| e.times.last_modification.or(e.times.location_changed))
-        });
-        let children = group
-            .groups
-            .iter()
-            .filter_map(|child| last.get(child).copied().flatten());
-        last.insert(id, entries.chain(children).chain(own).max());
-
-        if let Some(remaining) = group.parent.and_then(|parent| children_left.get_mut(&parent)) {
-            *remaining -= 1;
-            if *remaining == 0 {
-                #[allow(clippy::unwrap_used)] // guarded by the `and_then` above
-                ready.push(group.parent.unwrap());
-            }
-        }
-    }
-    // Only a cycle can leave a group unanswered, and a cycle is a broken file
-    // rather than a shape to reason about. Its own time is the honest floor:
-    // never less than what the group itself records.
-    for (id, group) in &db.groups {
-        last.entry(*id)
-            .or_insert_with(|| group.times.last_modification.or(group.times.location_changed));
-    }
-    last
+/// The groups only `holder` has, because `other` has deleted them for good.
+fn groups_deleted_by(other: &Database, holder: &Database) -> HashSet<GroupId> {
+    let groups = holder.groups.values().filter(|group| {
+        let deleted = other.deleted_objects.get(&group.id.uuid());
+        !other.groups.contains_key(&group.id)
+            && deleted.is_some_and(|deleted| deletion_holds(*deleted, &group.times))
+    });
+    groups.map(|group| group.id).collect()
 }
 
 /// Merge groups from `source` into `dest`, appending to a log of the merge process.
+///
+/// Who deletes a group for good cannot know what the other side has put into it, and what they
+/// have moved out of it before is still in there on the other side. So the groups one side has
+/// deleted are there until everything stands where it belongs, and go only if nothing is left in
+/// them then.
 ///
 /// NOTE: this function will also call `merge_entries` to handle entries within the groups.
 fn merge_groups(dest_db: &mut Database, source_db: &Database, log: &mut MergeLog) -> Result<(), MergeError> {
     let dest_groups = dest_db.groups.keys().cloned().collect::<HashSet<_>>();
     let source_groups = source_db.groups.keys().cloned().collect::<HashSet<_>>();
-    let source_last_updates = subtree_last_updates(source_db);
-    let dest_last_updates = subtree_last_updates(dest_db);
+    let deleted_in_source = groups_deleted_by(source_db, dest_db);
+    let deleted_in_dest = groups_deleted_by(dest_db, source_db);
 
-    // Handle groups that exist only in source and might need to be added.
-    let mut groups_to_add = HashSet::new();
-    for &id in source_groups.difference(&dest_groups) {
-        // was the group deleted in dest?
-        if let Some(deletion_time) = dest_db.deleted_objects.get(&id.uuid()) {
-            // get the last modification time of the group in source.
-            let source_last_update = source_last_updates.get(&id).copied().flatten();
-
-            // compare deletion time and last update time to decide whether to re-add the group
-            match (deletion_time, source_last_update) {
-                (Some(deletion_time), Some(source_last_update)) => {
-                    // if the group was deleted after its last modification time in source,
-                    // do not re-add it, otherwise we can re-add the group
-                    if *deletion_time >= source_last_update {
-                        continue;
-                    }
-                }
-                (Some(_), None) => {
-                    // blank last update time in source - do not re-add the group
-                    continue;
-                }
-                (None, Some(_)) => {
-                    // blank deletion time is probably older than concrete update time - re-add the
-                    // group
-                }
-                (None, None) => {
-                    // both times are blank - do not re-add the group
-                    continue;
-                }
-            }
-        }
-
-        groups_to_add.insert(id);
-    }
+    // Handle groups that exist only in source.
+    let mut groups_to_add: HashSet<_> = source_groups.difference(&dest_groups).copied().collect();
 
     // actually add groups from groups_to_add. Use a stack to ensure that parent groups are added as needed
     let mut add_stack = Vec::new();
@@ -783,10 +724,12 @@ fn merge_groups(dest_db: &mut Database, source_db: &Database, log: &mut MergeLog
             dest_group.previous_parent_group = source.previous_parent_group;
             dest_group.tags = source.tags.clone();
 
-            log.events.push(MergeEvent {
-                target: MergeEventTarget::Group(id),
-                event_type: MergeEventType::Created,
-            });
+            if !deleted_in_dest.contains(&id) {
+                log.events.push(MergeEvent {
+                    target: MergeEventTarget::Group(id),
+                    event_type: MergeEventType::Created,
+                });
+            }
 
             // success - remove the current item from the stack (it was already removed from the set)
             add_stack.pop();
@@ -799,44 +742,10 @@ fn merge_groups(dest_db: &mut Database, source_db: &Database, log: &mut MergeLog
         }
     }
 
-    // Handle groups that exist only in destination. These groups might need to be deleted.
-    let mut to_delete = Vec::new();
-    for &id in dest_groups.difference(&source_groups) {
-        // was the group deleted in source?
-        if let Some(deletion_time) = source_db.deleted_objects.get(&id.uuid()) {
-            let dest_last_updated = dest_last_updates.get(&id).copied().flatten();
-            if let (Some(deletion_time), Some(dest_last_updated)) = (deletion_time, dest_last_updated) {
-                // if the group was deleted and then later modified in dest, do not delete it
-                if *deletion_time < dest_last_updated {
-                    continue;
-                }
-            }
-
-            // queue the deletion so that all subgroups will also emit a deletion event
-            to_delete.push(id);
-            dest_db.deleted_objects.insert(id.uuid(), *deletion_time);
-
-            log.events.push(MergeEvent {
-                target: MergeEventTarget::Group(id),
-                event_type: MergeEventType::Deleted,
-            });
-        }
-    }
-
-    // perform the entry merges now that all groups that need adding are added but the groups that
-    // need deleting still haven't been deleted, so that the entries can still be accessed and
-    // generate events
+    // perform the entry merges now that all groups an entry can stand in are there
     merge_entries(dest_db, source_db, log)?;
 
-    // perform all group deletions
-    while let Some(id) = to_delete.pop() {
-        if let Some(group) = dest_db.group_mut(id) {
-            group.remove();
-        }
-    }
-
-    // re-compute the group set after additions and deletions
-    let dest_groups = dest_db.groups.keys().cloned().collect::<HashSet<_>>();
+    let groups_now = dest_db.groups.keys().cloned().collect::<HashSet<_>>();
 
     // Handle groups that exist in both source and destination.
     let mut moves = Vec::new();
@@ -874,7 +783,7 @@ fn merge_groups(dest_db: &mut Database, source_db: &Database, log: &mut MergeLog
                         continue;
                     };
 
-                    if !dest_groups.contains(&parent_id) {
+                    if !groups_now.contains(&parent_id) {
                         log.warnings.push(MergeWarning::CannotMoveGroup {
                             group: id,
                             into: parent_id,
@@ -964,6 +873,36 @@ fn merge_groups(dest_db: &mut Database, source_db: &Database, log: &mut MergeLog
         group.move_to(parent_id)?;
     }
 
+    // Now the deleted groups go, each with those above it that hold nothing else.
+    for &id in deleted_in_source.union(&deleted_in_dest) {
+        let mut next = Some(id);
+        while let Some(id) = next {
+            let is_deleted = deleted_in_source.contains(&id) || deleted_in_dest.contains(&id);
+            let Some(group) = dest_db.group_mut(id).filter(|_| is_deleted) else {
+                break;
+            };
+            if !group.entries.is_empty() || !group.groups.is_empty() {
+                break;
+            }
+            next = group.parent;
+            group.remove();
+            if deleted_in_source.contains(&id) {
+                log.events.push(MergeEvent {
+                    target: MergeEventTarget::Group(id),
+                    event_type: MergeEventType::Deleted,
+                });
+            }
+        }
+    }
+    for id in deleted_in_dest {
+        if dest_db.groups.contains_key(&id) {
+            log.events.push(MergeEvent {
+                target: MergeEventTarget::Group(id),
+                event_type: MergeEventType::Created,
+            });
+        }
+    }
+
     Ok(())
 }
 
@@ -980,32 +919,8 @@ fn merge_entries(dest_db: &mut Database, source_db: &Database, log: &mut MergeLo
 
         // was the entry deleted in dest?
         if let Some(deletion_time) = dest_db.deleted_objects.get(&id.uuid()) {
-            // get the last modification or location change time in source.
-            let source_update_time = source_entry
-                .times
-                .last_modification
-                .or(source_entry.times.location_changed);
-
-            match (deletion_time, source_update_time) {
-                (Some(deletion_time), Some(source_update_time)) => {
-                    // if the entry was deleted after its last modification time in source,
-                    // do not re-add it
-                    if *deletion_time >= source_update_time {
-                        continue;
-                    }
-                }
-                (Some(_), None) => {
-                    // blank last update time in source - do not re-add the entry
-                    continue;
-                }
-                (None, Some(_)) => {
-                    // blank deletion time is probably older than concrete update time - re-add the
-                    // entry
-                }
-                (None, None) => {
-                    // both times are blank - do not re-add the entry
-                    continue;
-                }
+            if deletion_holds(*deletion_time, &source_entry.times) {
+                continue;
             }
 
             // otherwise, we can re-add the entry
@@ -1039,16 +954,9 @@ fn merge_entries(dest_db: &mut Database, source_db: &Database, log: &mut MergeLo
 
         // was the entry deleted in source?
         if let Some(deletion_time) = source_db.deleted_objects.get(&id.uuid()) {
-            let dest_update_time = dest_entry
-                .times
-                .last_modification
-                .or(dest_entry.times.location_changed);
-
-            if let (Some(deletion_time), Some(dest_update_time)) = (deletion_time, dest_update_time) {
-                // if the entry was deleted and then later modified in dest, do not delete it
-                if *deletion_time < dest_update_time {
-                    continue;
-                }
+            // if the entry was deleted and then later modified in dest, do not delete it
+            if !deletion_holds(*deletion_time, &dest_entry.times) {
+                continue;
             }
 
             dest_entry.remove();
@@ -1570,12 +1478,10 @@ mod merge_tests {
         assert!(dest.entry(ENTRY2_ID).is_none(), "and takes its entry with it");
     }
 
-    /// The callers ask about every group the file holds, not only the ones
-    /// the root can reach. Walking down from the root answered nothing for a
-    /// group whose parent chain is broken, and a tombstone could then delete
-    /// a branch written long after the deletion.
+    /// Not every group a file holds can be reached from the root. What is alive
+    /// in such a branch is as safe from a deletion as anywhere else.
     #[test]
-    fn a_group_the_root_cannot_reach_still_reports_its_freshness() {
+    fn a_deletion_spares_what_the_root_cannot_reach() {
         use chrono::TimeDelta;
 
         use crate::db::Times;
@@ -1584,6 +1490,11 @@ mod merge_tests {
         let mut dest = create_test_database();
         for id in [GROUP1_ID, SUBGROUP1_ID] {
             dest.group_mut(id).unwrap().times.last_modification = Some(deleted_at);
+        }
+        let mut source = dest.clone();
+        delete_group(&mut source, GROUP1_ID, 0);
+        for time in source.deleted_objects.values_mut() {
+            *time = Some(deleted_at);
         }
         dest.entry_mut(ENTRY2_ID).unwrap().times.last_modification = Some(Times::now());
         // Detach the branch from the root without removing it, the shape a
@@ -1595,13 +1506,10 @@ mod merge_tests {
             .groups
             .remove(&GROUP1_ID);
 
-        let freshness = super::subtree_last_updates(&dest);
+        dest.merge(&source).unwrap();
 
-        assert_eq!(
-            freshness.get(&GROUP1_ID).copied().flatten(),
-            dest.entry(ENTRY2_ID).unwrap().times.last_modification,
-            "the detached branch still reports the entry written inside it"
-        );
+        assert!(dest.entry(ENTRY2_ID).is_some());
+        assert!(dest.group(GROUP1_ID).is_some());
     }
 
     /// A move nobody can rank decides nothing. Keeping the destination on a
@@ -3360,6 +3268,383 @@ mod merge_tests {
             .deleted_objects
             .contains_key(&deleted_group_id.uuid()));
         assert!(!destination_db.deleted_objects.contains_key(&new_entry_id.uuid()));
+    }
+
+    fn second(second: i64) -> Option<chrono::NaiveDateTime> {
+        Some(Times::epoch() + chrono::TimeDelta::seconds(second))
+    }
+
+    fn new_group(db: &mut Database, parent: GroupId, at: i64) -> GroupId {
+        let mut parent = db.group_mut(parent).unwrap();
+        let mut group = parent.add_group();
+        group.times.last_modification = second(at);
+        group.times.location_changed = second(at);
+        group.id()
+    }
+
+    fn new_entry(db: &mut Database, parent: GroupId, at: i64) -> EntryId {
+        let mut parent = db.group_mut(parent).unwrap();
+        let mut entry = parent.add_entry();
+        entry.times.location_changed = second(at);
+        let id = entry.id();
+        change(db, id, at);
+        id
+    }
+
+    /// Another version of an entry, with a file of its own.
+    fn change(db: &mut Database, id: EntryId, at: i64) {
+        let mut entry = db.entry_mut(id).unwrap();
+        let mut earlier = crate::db::Entry::clone(&entry);
+        let mut history = earlier.history.take().unwrap_or_default();
+        if !earlier.attachments.is_empty() {
+            history.add_entry(earlier);
+        }
+        entry.history = Some(history);
+        entry.set_unprotected(fields::NOTES, at.to_string());
+        entry.remove_attachment_by_name("file");
+        entry.add_attachment("file", Value::unprotected(at.to_string().into_bytes()));
+        entry.times.last_modification = second(at);
+    }
+
+    /// The versions of an entry, the present one included. Each has to hold its own file.
+    fn versions(db: &Database, id: EntryId) -> std::collections::BTreeSet<String> {
+        let entry = db.entry(id).unwrap();
+        let earlier = entry.history.iter().flat_map(|history| &history.entries);
+        let versions = earlier.chain([&*entry]).map(|version| {
+            let notes = version.get(fields::NOTES).unwrap().to_string();
+            let file = db.attachment(version.attachments["file"]).unwrap();
+            assert_eq!(file.data.get(), notes.as_bytes());
+            notes
+        });
+        versions.collect()
+    }
+
+    fn move_entry(db: &mut Database, id: EntryId, to: GroupId, at: i64) {
+        let mut entry = db.entry_mut(id).unwrap();
+        entry.move_to(to).unwrap();
+        entry.times.location_changed = second(at);
+    }
+
+    fn move_group(db: &mut Database, id: GroupId, to: GroupId, at: i64) {
+        let mut group = db.group_mut(id).unwrap();
+        group.move_to(to).unwrap();
+        group.times.location_changed = second(at);
+    }
+
+    /// Delete a group for good, with everything in it.
+    fn delete_group(db: &mut Database, id: GroupId, at: i64) {
+        let earlier = db.deleted_objects.clone();
+        db.group_mut(id).unwrap().track_changes().remove().unwrap();
+        for (uuid, time) in &mut db.deleted_objects {
+            *time = earlier.get(uuid).copied().unwrap_or(second(at));
+        }
+    }
+
+    /// Merge `source` into `dest`. Nothing is left out with a warning, nothing that is still there
+    /// has a tombstone, and an entry is gone only if the side without it has deleted it after its
+    /// last change. What stays has all the versions both sides hold, except for the present one in
+    /// `source` where `dest` has a later one: the merge does not archive that. A deleted group is
+    /// only there if something is in it, and one nobody has deleted always is.
+    fn merged(dest: &Database, source: &Database) -> (Database, super::MergeLog) {
+        let mut merged = dest.clone();
+        let log = merged.merge(source).unwrap();
+        assert!(log.warnings.is_empty(), "{:?}", log.warnings);
+        for uuid in merged.deleted_objects.keys() {
+            assert!(!merged.entries.contains_key(&EntryId::from_uuid(*uuid)));
+            assert!(!merged.groups.contains_key(&GroupId::from_uuid(*uuid)));
+        }
+        for (holder, other) in [(dest, source), (source, dest)] {
+            for (id, entry) in &holder.entries {
+                let deleted = other.deleted_objects.get(&id.uuid());
+                let deleted = deleted.is_some_and(|at| *at >= entry.times.last_modification);
+                if other.entries.contains_key(id) || !deleted {
+                    assert!(merged.entries.contains_key(id), "an entry has disappeared");
+                    let mut held = versions(holder, *id);
+                    let later = dest.entries.get(id).map(|ours| ours.times.last_modification);
+                    if later > Some(entry.times.last_modification) {
+                        held.remove(entry.get(fields::NOTES).unwrap());
+                    }
+                    assert!(versions(&merged, *id).is_superset(&held));
+                }
+            }
+            for (id, group) in &holder.groups {
+                let deleted = other.deleted_objects.get(&id.uuid());
+                let deleted = !other.groups.contains_key(id)
+                    && deleted.is_some_and(|at| *at >= group.times.last_modification);
+                let group = merged.groups.get(id);
+                let empty = group.map(|group| group.entries.is_empty() && group.groups.is_empty());
+                assert_ne!(empty, if deleted { Some(true) } else { None });
+            }
+        }
+        (merged, log)
+    }
+
+    /// Merge two copies on both devices. Both come to the same tree and the same tombstones, and
+    /// merging again changes nothing but earlier versions that catch up.
+    fn merged_both_ways(a: &Database, b: &Database) -> [(Database, super::MergeLog); 2] {
+        let places = |db: &Database| {
+            let entries = db
+                .entries
+                .iter()
+                .map(|(id, entry)| (id.uuid(), Some(entry.parent)));
+            let groups = db.groups.iter().map(|(id, group)| (id.uuid(), group.parent));
+            entries
+                .chain(groups)
+                .collect::<std::collections::BTreeMap<_, _>>()
+        };
+        let without_history = |db: &Database| {
+            let mut db = db.clone();
+            db.entries.values_mut().for_each(|entry| entry.history = None);
+            (db.entries, db.groups, db.deleted_objects)
+        };
+        let both = [merged(a, b), merged(b, a)];
+        let [(on_a, _), (on_b, _)] = &both;
+        assert_eq!(places(on_a), places(on_b));
+        assert_eq!(on_a.deleted_objects, on_b.deleted_objects);
+        for (one, other) in [(on_a, on_b), (on_b, on_a)] {
+            assert!(without_history(&merged(one, other).0) == without_history(one));
+        }
+        both
+    }
+
+    fn group_events(log: &super::MergeLog) -> Vec<(GroupId, String)> {
+        let events = log.events.iter().filter_map(|event| match event.target {
+            super::MergeEventTarget::Group(id) => Some((id, format!("{:?}", event.event_type))),
+            super::MergeEventTarget::Entry(_) => None,
+        });
+        events.collect()
+    }
+
+    /// The everyday case in a vault two people share: one puts an entry into a group, and the
+    /// other one, who has not seen it, deletes the group for good after that.
+    #[test]
+    fn an_entry_put_into_a_group_deleted_elsewhere_survives() {
+        let mut base = Database::new();
+        let root = base.root().id();
+        let group = new_group(&mut base, root, 1);
+        let old = new_entry(&mut base, group, 2);
+        let known = new_entry(&mut base, root, 3);
+        let mut deleted = base.clone();
+        delete_group(&mut deleted, group, 50);
+        // A file under a number the other side uses for another one.
+        new_entry(&mut deleted, root, 51);
+
+        let mut added = base.clone();
+        let new = new_entry(&mut added, group, 39);
+        change(&mut added, new, 40);
+        // KeePassXC moves an entry without a new modification time.
+        let mut moved = base.clone();
+        move_entry(&mut moved, known, group, 40);
+        let mut moved_and_changed = moved.clone();
+        change(&mut moved_and_changed, known, 41);
+
+        for (ours, id, held) in [
+            (added, new, vec!["39", "40"]),
+            (moved, known, vec!["3"]),
+            (moved_and_changed, known, vec!["3", "41"]),
+        ] {
+            let [(here, log_here), (there, log_there)] = merged_both_ways(&ours, &deleted);
+            for merged in [&here, &there] {
+                assert_eq!(merged.entry(id).unwrap().parent().id(), group);
+                assert!(versions(merged, id).iter().eq(&held));
+                assert!(merged.entry(old).is_none(), "that one was deleted with the group");
+                assert!(!merged.deleted_objects.contains_key(&group.uuid()));
+            }
+            assert_eq!(group_events(&log_here), []);
+            assert_eq!(group_events(&log_there), [(group, "Created".to_string())]);
+        }
+    }
+
+    /// The whole way to what is still alive stays, and nothing beside it.
+    #[test]
+    fn a_group_deleted_elsewhere_stays_as_the_way_to_what_lives_below_it() {
+        let mut base = Database::new();
+        let root = base.root().id();
+        let shelf = new_group(&mut base, root, 1);
+        let above = new_group(&mut base, shelf, 1);
+        let way = new_group(&mut base, above, 1);
+        let below = new_group(&mut base, way, 1);
+        let beside = [above, way, below].map(|parent| new_group(&mut base, parent, 1));
+        let old = [way, beside[0]].map(|parent| new_entry(&mut base, parent, 2));
+        let mut deleted = base.clone();
+        delete_group(&mut deleted, above, 50);
+
+        let mut with_entry = base.clone();
+        new_entry(&mut with_entry, below, 40);
+        // An empty group nobody has deleted is alive as well.
+        let mut with_group = base.clone();
+        new_group(&mut with_group, below, 40);
+
+        for ours in [with_entry, with_group] {
+            for (merged, log) in merged_both_ways(&ours, &deleted) {
+                for id in [above, way, below] {
+                    assert!(merged.group(id).is_some());
+                    assert!(!group_events(&log).contains(&(id, "Deleted".to_string())));
+                }
+                assert!(beside.iter().all(|id| merged.group(*id).is_none()));
+                assert!(old.iter().all(|id| merged.entry(*id).is_none()));
+            }
+        }
+    }
+
+    /// A group both sides hold stands where it was moved last, also when one of the two places is
+    /// in a group that was deleted.
+    #[test]
+    fn a_group_moved_out_of_or_into_a_deleted_one_survives() {
+        let mut base = Database::new();
+        let root = base.root().id();
+        let [group, elsewhere] = [(); 2].map(|()| new_group(&mut base, root, 1));
+
+        // Moved out of it before it was deleted, and the other side still has it in there.
+        let mut ours = base.clone();
+        let inner = new_group(&mut ours, group, 2);
+        let entry = new_entry(&mut ours, inner, 2);
+        let mut deleted = ours.clone();
+        move_group(&mut deleted, inner, elsewhere, 40);
+        delete_group(&mut deleted, group, 50);
+        for (merged, _) in merged_both_ways(&ours, &deleted) {
+            assert_eq!(merged.group(inner).unwrap().parent().unwrap().id(), elsewhere);
+            assert_eq!(merged.entry(entry).unwrap().parent().id(), inner);
+            assert!(merged.group(group).is_none(), "nothing is left in it");
+        }
+
+        // Moved into it by a side that does not know it is going to be deleted.
+        let mut deleted = base.clone();
+        let inner = new_group(&mut deleted, elsewhere, 2);
+        let entry = new_entry(&mut deleted, inner, 2);
+        let mut ours = deleted.clone();
+        move_group(&mut ours, inner, group, 40);
+        delete_group(&mut deleted, group, 50);
+        for (merged, _) in merged_both_ways(&ours, &deleted) {
+            assert_eq!(merged.group(inner).unwrap().parent().unwrap().id(), group);
+            assert_eq!(merged.entry(entry).unwrap().parent().id(), inner);
+        }
+    }
+
+    /// A deletion still is one. Only what was changed after it stays.
+    #[test]
+    fn a_deleted_group_goes_when_nothing_is_left_in_it() {
+        let mut base = Database::new();
+        let root = base.root().id();
+        let group = new_group(&mut base, root, 1);
+        let old = new_entry(&mut base, group, 2);
+        let moved = new_entry(&mut base, group, 3);
+        let mut deleted = base.clone();
+        move_entry(&mut deleted, moved, root, 40);
+        delete_group(&mut deleted, group, 50);
+
+        // Changed later, but it is not in the group any more.
+        let mut ours = base.clone();
+        change(&mut ours, moved, 60);
+        change(&mut ours, old, 49);
+        for (merged, log) in merged_both_ways(&ours, &deleted) {
+            assert!(merged.group(group).is_none());
+            assert!(merged.entry(old).is_none());
+            assert_eq!(merged.entry(moved).unwrap().parent().id(), root);
+            assert!(group_events(&log).iter().all(|(_, event)| event == "Deleted"));
+        }
+
+        // Deleted with the group and changed after that.
+        change(&mut ours, old, 60);
+        for (merged, _) in merged_both_ways(&ours, &deleted) {
+            assert_eq!(merged.entry(old).unwrap().parent().id(), group);
+        }
+
+        // The group itself was.
+        let mut ours = base.clone();
+        ours.group_mut(group).unwrap().times.last_modification = second(60);
+        for (merged, _) in merged_both_ways(&ours, &deleted) {
+            assert!(merged.group(group).is_some());
+            assert!(merged.entry(old).is_none());
+        }
+    }
+
+    /// Some programs write no times. A deletion without one does not hold against a change with
+    /// one, on neither side, and a group that goes needs no time.
+    #[test]
+    fn a_deletion_without_a_time_means_the_same_on_both_sides() {
+        let mut base = Database::new();
+        let root = base.root().id();
+        let group = new_group(&mut base, root, 1);
+        let entry = new_entry(&mut base, group, 2);
+        let mut deleted = base.clone();
+        delete_group(&mut deleted, group, 50);
+        for time in deleted.deleted_objects.values_mut() {
+            *time = None;
+        }
+        for (merged, _) in merged_both_ways(&base, &deleted) {
+            assert_eq!(merged.entry(entry).unwrap().parent().id(), group);
+        }
+
+        let mut undated = Database::new();
+        let root = undated.root().id();
+        let group = new_group(&mut undated, root, 1);
+        undated.group_mut(group).unwrap().times.last_modification = None;
+        undated.group_mut(group).unwrap().times.location_changed = None;
+        let mut deleted = undated.clone();
+        delete_group(&mut deleted, group, 50);
+        for (merged, _) in merged_both_ways(&undated, &deleted) {
+            assert!(merged.group(group).is_none());
+        }
+    }
+
+    /// Two devices and the file they share, with groups and entries added, changed, moved and
+    /// deleted for good in any order. [`merged`] looks after every single merge.
+    #[test]
+    fn no_entry_disappears_that_nobody_has_deleted() {
+        const ROUNDS: u64 = 400;
+        for round in 0..ROUNDS {
+            let mut state = (round + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let mut random = |below: usize| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 32) as usize % below
+            };
+            let mut shared = Database::new();
+            // In the order they were made. A group only moves into an older one: two moves that
+            // make a circle together are refused, and that is not what this is about.
+            let mut groups = vec![shared.root().id()];
+            let mut entries = Vec::new();
+            let mut devices = [shared.clone(), shared.clone()];
+            for at in 1..10 + random(40) as i64 {
+                let device = &mut devices[random(2)];
+                let here: Vec<_> = groups
+                    .iter()
+                    .copied()
+                    .filter(|id| device.groups.contains_key(id))
+                    .collect();
+                let group = random(here.len());
+                let held: Vec<EntryId> = entries
+                    .iter()
+                    .copied()
+                    .filter(|id| device.entries.contains_key(id))
+                    .collect();
+                let entry = (!held.is_empty()).then(|| held[random(held.len())]);
+                match (random(12), entry) {
+                    (0 | 1, _) => {
+                        *device = merged(device, &shared).0;
+                        shared = device.clone();
+                    }
+                    (2 | 3, _) => groups.push(new_group(device, here[group], at)),
+                    (4 | 5, _) => entries.push(new_entry(device, here[group], at)),
+                    (6, Some(entry)) => change(device, entry, at),
+                    (7, Some(entry)) => move_entry(device, entry, here[group], at),
+                    (8, Some(entry)) => {
+                        device.entry_mut(entry).unwrap().track_changes().remove();
+                        device.deleted_objects.insert(entry.uuid(), second(at));
+                    }
+                    (9, _) if group > 0 => move_group(device, here[group], here[random(group)], at),
+                    (10, _) if group > 0 => delete_group(device, here[group], at),
+                    (11, _) if group > 0 => {
+                        device.group_mut(here[group]).unwrap().times.last_modification = second(at);
+                    }
+                    _ => {}
+                }
+            }
+            let [a, b] = &devices;
+            merged_both_ways(a, b);
+        }
     }
 
     /// Test that a new entry in a non-root group in source is added to destination when merging.
