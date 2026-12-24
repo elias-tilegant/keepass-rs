@@ -2,14 +2,19 @@ use crate::{
     config::{CompressionConfig, DatabaseConfig, InnerCipherConfig, KdfConfig, OuterCipherConfig},
     crypt::{calculate_sha256, ciphers::Cipher},
     db::{Database, DatabaseFormatError, DatabaseOpenError},
-    format::DatabaseVersion,
+    format::{
+        bytes::{u32_at_start, u64_at_start, Bytes},
+        DatabaseVersion,
+    },
     key::{DatabaseKey, DatabaseKeyError},
 };
 
-use byteorder::{ByteOrder, LittleEndian};
 use thiserror::Error;
 
 use std::convert::TryFrom;
+
+/// The number of bytes the contents begin with that tell a wrong password.
+const STREAM_START_SIZE: usize = 32;
 
 #[derive(Debug)]
 struct KDBX3Header {
@@ -40,7 +45,10 @@ fn parse_outer_header(data: &[u8]) -> Result<KDBX3Header, Kdbx3OuterHeaderError>
     let mut inner_cipher: Option<InnerCipherConfig> = None;
 
     // skip over the version header
-    let mut pos = DatabaseVersion::get_version_header_size();
+    let mut fields = Bytes::new(data);
+    fields
+        .take(DatabaseVersion::get_version_header_size())
+        .ok_or(Kdbx3OuterHeaderError::UnexpectedEof)?;
 
     // parse header
     loop {
@@ -54,11 +62,11 @@ fn parse_outer_header(data: &[u8]) -> Result<KDBX3Header, Kdbx3OuterHeaderError>
         //   entry_buffer: [u8; entry_length]       // the entry buffer
         // )
 
-        let entry_type = data[pos];
-        let entry_length: usize = LittleEndian::read_u16(&data[pos + 1..(pos + 3)]) as usize;
-        let entry_buffer = &data[(pos + 3)..(pos + 3 + entry_length)];
-
-        pos += 3 + entry_length;
+        let entry_type = fields.u8().ok_or(Kdbx3OuterHeaderError::UnexpectedEof)?;
+        let entry_length = fields.u16().ok_or(Kdbx3OuterHeaderError::UnexpectedEof)?;
+        let entry_buffer = fields
+            .take(entry_length as usize)
+            .ok_or(Kdbx3OuterHeaderError::UnexpectedEof)?;
 
         match entry_type {
             // END - finished parsing header
@@ -77,7 +85,8 @@ fn parse_outer_header(data: &[u8]) -> Result<KDBX3Header, Kdbx3OuterHeaderError>
 
             // COMPRESSIONFLAGS - first byte determines compression of payload
             3 => {
-                compression = Some(CompressionConfig::try_from(LittleEndian::read_u32(entry_buffer))?);
+                let id = u32_at_start(entry_buffer).ok_or(Kdbx3OuterHeaderError::UnexpectedEof)?;
+                compression = Some(CompressionConfig::try_from(id)?);
             }
 
             // MASTERSEED - Master seed for deriving the master key
@@ -87,7 +96,10 @@ fn parse_outer_header(data: &[u8]) -> Result<KDBX3Header, Kdbx3OuterHeaderError>
             5 => transform_seed = Some(entry_buffer.to_vec()),
 
             // TRANSFORMROUNDS - Number of rounds used in derivation of transformed key
-            6 => transform_rounds = Some(LittleEndian::read_u64(entry_buffer)),
+            6 => {
+                let rounds = u64_at_start(entry_buffer).ok_or(Kdbx3OuterHeaderError::UnexpectedEof)?;
+                transform_rounds = Some(rounds);
+            }
 
             // ENCRYPTIONIV - Initialization Vector for decrypting the payload
             7 => outer_iv = Some(entry_buffer.to_vec()),
@@ -101,7 +113,8 @@ fn parse_outer_header(data: &[u8]) -> Result<KDBX3Header, Kdbx3OuterHeaderError>
             // INNERRANDOMSTREAMID - specifies which cipher suite
             //                       to use for decrypting the inner protected values
             10 => {
-                inner_cipher = Some(InnerCipherConfig::try_from(LittleEndian::read_u32(entry_buffer))?);
+                let id = u32_at_start(entry_buffer).ok_or(Kdbx3OuterHeaderError::UnexpectedEof)?;
+                inner_cipher = Some(InnerCipherConfig::try_from(id)?);
             }
 
             _ => {
@@ -127,6 +140,11 @@ fn parse_outer_header(data: &[u8]) -> Result<KDBX3Header, Kdbx3OuterHeaderError>
     let stream_start = get_or_err(stream_start, "Stream start bytes")?;
     let inner_cipher = get_or_err(inner_cipher, "Inner cipher ID")?;
 
+    // KeePass writes 32 bytes and compares as many. With none at all, every password would fit.
+    if stream_start.len() != STREAM_START_SIZE {
+        return Err(Kdbx3OuterHeaderError::IncompleteOuterHeader("Stream start bytes"));
+    }
+
     // KDF type is always AES for KDBX3
     let kdf_config = KdfConfig::Aes {
         rounds: transform_rounds,
@@ -142,12 +160,15 @@ fn parse_outer_header(data: &[u8]) -> Result<KDBX3Header, Kdbx3OuterHeaderError>
         protected_stream_key,
         stream_start,
         inner_cipher,
-        body_start: pos,
+        body_start: data.len() - fields.rest().len(),
     })
 }
 
 #[derive(Debug, Error)]
 pub enum Kdbx3OuterHeaderError {
+    #[error("Unexpected end of file while parsing outer header")]
+    UnexpectedEof,
+
     #[error(transparent)]
     InnerCipher(#[from] crate::config::InnerCipherConfigError),
 
@@ -198,13 +219,13 @@ pub(crate) fn decrypt_kdbx3(
         public_custom_data: Default::default(),
     };
 
-    let mut pos = header.body_start;
-
     // Turn enums into appropriate trait objects
     let compression = config.compression_config.get_compression();
 
     // Rest of file after header is payload
-    let payload_encrypted = &data[pos..];
+    let payload_encrypted = data
+        .get(header.body_start..)
+        .ok_or(DatabaseOpenError::UnexpectedEof)?;
 
     // derive master key from composite key, transform_seed, transform_rounds and master_seed
     let key_elements = db_key.get_key_elements()?;
@@ -226,13 +247,13 @@ pub(crate) fn decrypt_kdbx3(
         .decrypt(payload_encrypted)?;
 
     // Check if we decrypted correctly
-    if &payload[0..header.stream_start.len()] != header.stream_start.as_slice() {
+    let mut payload = Bytes::new(&payload);
+    if payload.take(STREAM_START_SIZE) != Some(header.stream_start.as_slice()) {
         return Err(DatabaseKeyError::IncorrectKey.into());
     }
 
     let mut buf = Vec::new();
 
-    pos = 32;
     let mut block_index = 0;
     loop {
         // Parse blocks in payload.
@@ -246,16 +267,14 @@ pub(crate) fn decrypt_kdbx3(
         //   block_buffer_compressed: [u8, block_size]      // Block data, possibly compressed
         // )
 
-        // let block_id = LittleEndian::read_u32(&payload[pos..(pos + 4)]);
-        let block_hash = &payload[(pos + 4)..(pos + 36)];
-        let block_size = LittleEndian::read_u32(&payload[(pos + 36)..(pos + 40)]) as usize;
+        let _block_id = payload.u32().ok_or(DatabaseOpenError::UnexpectedEof)?;
+        let block_hash = payload.take(32).ok_or(DatabaseOpenError::UnexpectedEof)?;
+        let block_buffer_compressed = payload.with_length().ok_or(DatabaseOpenError::UnexpectedEof)?;
 
         // A block with size 0 means we have hit EOF
-        if block_size == 0 {
+        if block_buffer_compressed.is_empty() {
             break;
         }
-
-        let block_buffer_compressed = &payload[(pos + 40)..(pos + 40 + block_size)];
 
         // Test block hash
         let block_hash_check = calculate_sha256(&[block_buffer_compressed]);
@@ -266,9 +285,8 @@ pub(crate) fn decrypt_kdbx3(
         }
 
         // Decompress block_buffer_compressed
-        buf.append(&mut block_buffer_compressed.to_vec());
+        buf.extend_from_slice(block_buffer_compressed);
 
-        pos += 40 + block_size;
         block_index += 1;
     }
 

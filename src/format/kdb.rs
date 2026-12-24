@@ -323,9 +323,8 @@ fn parse_entries(
 
             // BinaryDesc
             0x000d => {
-                if let Some(ref data) = parsing_binary_data {
-                    entry_attachments.insert(from_utf8(field_value), data.clone());
-                    parsing_binary_desc = None;
+                if let Some(data) = parsing_binary_data.take() {
+                    entry_attachments.insert(from_utf8(field_value), data);
                 } else {
                     parsing_binary_desc = Some(from_utf8(field_value));
                 }
@@ -333,9 +332,8 @@ fn parse_entries(
 
             // BinaryData
             0x000e => {
-                if let Some(ref desc) = parsing_binary_desc {
-                    entry_attachments.insert(desc.clone(), field_value.to_vec());
-                    parsing_binary_data = None;
+                if let Some(desc) = parsing_binary_desc.take() {
+                    entry_attachments.insert(desc, field_value.to_vec());
                 } else {
                     parsing_binary_data = Some(field_value.to_vec());
                 }
@@ -400,10 +398,10 @@ pub(crate) fn parse_kdb(data: &[u8], db_key: &DatabaseKey) -> Result<Database, D
     let key_elements = db_key.get_key_elements()?;
     let key_elements: Vec<&[u8]> = key_elements.iter().map(|v| &v[..]).collect();
     let composite_key = if key_elements.len() == 1 {
-        #[allow(clippy::indexing_slicing, clippy::expect_used)] // key_elements is guaranteed to be 1 byte
+        #[allow(clippy::indexing_slicing)] // there is one element
         let key_element: [u8; 32] = key_elements[0]
             .try_into()
-            .expect("initializing from single element should always succeed");
+            .map_err(|_| DatabaseKeyError::InvalidKeyFile)?; // a password has 32 bytes, a key file any number
         GenericArray::from(key_element) // single pass of SHA256, already done before the call to parse()
     } else {
         calculate_sha256(&key_elements) // second pass of SHA256
@@ -442,7 +440,9 @@ pub(crate) fn parse_kdb(data: &[u8], db_key: &DatabaseKey) -> Result<Database, D
         .copied()
         .ok_or(DatabaseOpenError::UnexpectedEof)? as usize;
     let payload = payload_padded
-        .get(..payload_padded.len() - padlen)
+        .len()
+        .checked_sub(padlen)
+        .and_then(|length| payload_padded.get(..length))
         .ok_or(DatabaseOpenError::UnexpectedEof)?;
 
     // Check if we decrypted correctly

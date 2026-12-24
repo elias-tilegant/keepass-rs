@@ -1,11 +1,11 @@
 #[cfg(feature = "save_kdbx4")]
-use byteorder::WriteBytesExt;
-use byteorder::{ByteOrder, LittleEndian};
+use byteorder::{LittleEndian, WriteBytesExt};
 use std::collections::HashMap;
 #[cfg(feature = "save_kdbx4")]
 use std::io::Write;
 use thiserror::Error;
 
+use crate::format::bytes::{u32_at_start, u64_at_start, Bytes};
 #[cfg(feature = "save_kdbx4")]
 use crate::format::io::WriteLengthTaggedExt;
 
@@ -33,54 +33,47 @@ impl VariantDictionary {
     }
 
     pub(crate) fn parse(buffer: &[u8]) -> Result<VariantDictionary, VariantDictionaryError> {
-        let version = LittleEndian::read_u16(&buffer[0..2]);
+        let mut buffer = Bytes::new(buffer);
+        let version = buffer.u16().ok_or(VariantDictionaryError::NotTerminated)?;
 
         if version != VARIANT_DICTIONARY_VERSION {
             return Err(VariantDictionaryError::InvalidVersion { version });
         }
 
-        let mut pos = 2;
         let mut data = HashMap::new();
 
-        while pos + 9 < buffer.len() {
-            let value_type = buffer[pos];
-            pos += 1;
+        loop {
+            // even though we can determine when to stop parsing a VariantDictionary by where we
+            // are in the buffer, there should always be a value_type = 0 entry to denote that a
+            // VariantDictionary is finished
+            let value_type = buffer.u8().ok_or(VariantDictionaryError::NotTerminated)?;
+            if value_type == VARIANT_DICTIONARY_END {
+                break;
+            }
 
-            let key_length = LittleEndian::read_u32(&buffer[pos..(pos + 4)]) as usize;
-            pos += 4;
+            let key = buffer
+                .with_length()
+                .ok_or(VariantDictionaryError::NotTerminated)?;
+            let key = String::from_utf8_lossy(key).to_string();
+            let value = buffer
+                .with_length()
+                .ok_or(VariantDictionaryError::NotTerminated)?;
 
-            let key = String::from_utf8_lossy(&buffer[pos..(pos + key_length)]).to_string();
-            pos += key_length;
-
-            let value_length = LittleEndian::read_u32(&buffer[pos..(pos + 4)]) as usize;
-            pos += 4;
-
-            let value_buffer = &buffer[pos..(pos + value_length)];
-            pos += value_length;
-
+            let too_short = || VariantDictionaryError::TooShort { key: key.clone() };
             let value = match value_type {
-                U32_TYPE_ID => VariantDictionaryValue::UInt32(LittleEndian::read_u32(value_buffer)),
-                U64_TYPE_ID => VariantDictionaryValue::UInt64(LittleEndian::read_u64(value_buffer)),
-                BOOL_TYPE_ID => VariantDictionaryValue::Bool(value_buffer != [0]),
-                I32_TYPE_ID => VariantDictionaryValue::Int32(LittleEndian::read_i32(value_buffer)),
-                I64_TYPE_ID => VariantDictionaryValue::Int64(LittleEndian::read_i64(value_buffer)),
-                STR_TYPE_ID => {
-                    VariantDictionaryValue::String(String::from_utf8_lossy(value_buffer).to_string())
-                }
-                BYTES_TYPE_ID => VariantDictionaryValue::ByteArray(value_buffer.to_vec()),
+                U32_TYPE_ID => VariantDictionaryValue::UInt32(u32_at_start(value).ok_or_else(too_short)?),
+                U64_TYPE_ID => VariantDictionaryValue::UInt64(u64_at_start(value).ok_or_else(too_short)?),
+                BOOL_TYPE_ID => VariantDictionaryValue::Bool(value != [0]),
+                I32_TYPE_ID => VariantDictionaryValue::Int32(u32_at_start(value).ok_or_else(too_short)? as i32),
+                I64_TYPE_ID => VariantDictionaryValue::Int64(u64_at_start(value).ok_or_else(too_short)? as i64),
+                STR_TYPE_ID => VariantDictionaryValue::String(String::from_utf8_lossy(value).to_string()),
+                BYTES_TYPE_ID => VariantDictionaryValue::ByteArray(value.to_vec()),
                 _ => {
                     return Err(VariantDictionaryError::InvalidValueType { value_type });
                 }
             };
 
             data.insert(key, value);
-        }
-
-        if pos == buffer.len() || buffer[pos] != VARIANT_DICTIONARY_END {
-            // even though we can determine when to stop parsing a VariantDictionary by where we
-            // are in the buffer, there should always be a value_type = 0 entry to denote that a
-            // VariantDictionary is finished
-            return Err(VariantDictionaryError::NotTerminated);
         }
 
         Ok(VariantDictionary { data })
@@ -293,6 +286,9 @@ pub enum VariantDictionaryError {
 
     #[error("Mistyped value: {}", key)]
     Mistyped { key: String },
+
+    #[error("Value is too short: {}", key)]
+    TooShort { key: String },
 
     #[error("VariantDictionary did not end with null byte, when it should")]
     NotTerminated,

@@ -10,6 +10,7 @@ use crate::{
     crypt::{self, ciphers::Cipher},
     db::{Database, DatabaseFormatError, DatabaseOpenError, Value},
     format::{
+        bytes::{u32_at_start, Bytes},
         hmac_block_stream,
         kdbx4::{
             KDBX4OuterHeader, HEADER_COMMENT, HEADER_COMPRESSION_ID, HEADER_ENCRYPTION_IV, HEADER_END,
@@ -201,7 +202,8 @@ fn parse_outer_header(data: &[u8]) -> Result<(KDBX4OuterHeader, usize), Kdbx4Out
             }
 
             HEADER_COMPRESSION_ID => {
-                compression_config = Some(CompressionConfig::try_from(LittleEndian::read_u32(entry_buffer))?);
+                let id = u32_at_start(entry_buffer).ok_or(Kdbx4OuterHeaderError::UnexpectedEof)?;
+                compression_config = Some(CompressionConfig::try_from(id)?);
             }
 
             HEADER_MASTER_SEED => master_seed = Some(entry_buffer.to_vec()),
@@ -287,31 +289,31 @@ pub enum Kdbx4OuterHeaderError {
 fn parse_inner_header(
     data: &[u8],
 ) -> Result<(Vec<Value<Vec<u8>>>, KDBX4InnerHeader, usize), Kdbx4InnerHeaderError> {
-    let mut pos = 0;
+    let mut fields = Bytes::new(data);
 
     let mut inner_random_stream = None;
     let mut inner_random_stream_key = None;
     let mut header_attachments = Vec::new();
 
     loop {
-        let entry_type = data[pos];
-        let entry_length: usize = LittleEndian::read_u32(&data[pos + 1..(pos + 5)]) as usize;
-        let entry_buffer = &data[(pos + 5)..(pos + 5 + entry_length)];
-
-        pos += 5 + entry_length;
+        let entry_type = fields.u8().ok_or(Kdbx4InnerHeaderError::UnexpectedEof)?;
+        let entry_buffer = fields.with_length().ok_or(Kdbx4InnerHeaderError::UnexpectedEof)?;
 
         match entry_type {
             INNER_HEADER_END => break,
 
             INNER_HEADER_RANDOM_STREAM_ID => {
-                inner_random_stream = Some(InnerCipherConfig::try_from(LittleEndian::read_u32(entry_buffer))?);
+                let id = u32_at_start(entry_buffer).ok_or(Kdbx4InnerHeaderError::UnexpectedEof)?;
+                inner_random_stream = Some(InnerCipherConfig::try_from(id)?);
             }
 
             INNER_HEADER_RANDOM_STREAM_KEY => inner_random_stream_key = Some(entry_buffer.to_vec()),
 
             INNER_HEADER_BINARY_ATTACHMENTS => {
-                let flags = entry_buffer[0];
-                let data = entry_buffer[1..].to_vec();
+                let (flags, data) = entry_buffer
+                    .split_first()
+                    .ok_or(Kdbx4InnerHeaderError::UnexpectedEof)?;
+                let data = data.to_vec();
 
                 let protected = flags & 0x01 != 0;
 
@@ -342,11 +344,14 @@ fn parse_inner_header(
         inner_random_stream_key,
     };
 
-    Ok((header_attachments, inner_header, pos))
+    Ok((header_attachments, inner_header, data.len() - fields.rest().len()))
 }
 
 #[derive(Debug, Error)]
 pub enum Kdbx4InnerHeaderError {
+    #[error("Unexpected end of file while parsing inner header")]
+    UnexpectedEof,
+
     #[error(transparent)]
     InnerCipherConfig(#[from] crate::config::InnerCipherConfigError),
 

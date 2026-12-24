@@ -6,7 +6,7 @@
 use aes::Aes256;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use chacha20::ChaCha20;
-use cipher::{BlockCipherEncrypt, KeyInit, KeyIvInit, StreamCipher};
+use cipher::{BlockCipherEncrypt, BlockModeEncrypt, KeyInit, KeyIvInit, StreamCipher};
 use hmac::{Hmac, Mac};
 use keepass::DatabaseKey;
 use sha2::{Digest, Sha256, Sha512};
@@ -247,6 +247,57 @@ impl Kdbx3 {
         let master_key = sha256(&[&MASTER_SEED, &transformed_key(&composite_key())]);
         [self.header.clone(), chacha20(&master_key, payload)].concat()
     }
+}
+
+/// A KDB file (KeePass 1) with these groups and entries, each written with [kdb_field].
+pub fn kdb(groups: &[Vec<u8>], entries: &[Vec<u8>]) -> Vec<u8> {
+    kdb_with_payload(
+        groups.len() as u32,
+        entries.len() as u32,
+        &[groups.concat(), entries.concat()].concat(),
+    )
+}
+
+pub fn kdb_with_payload(groups: u32, entries: u32, payload: &[u8]) -> Vec<u8> {
+    let iv = [6; 16];
+    let master_key = sha256(&[
+        &MASTER_SEED[..16],
+        &transformed_key(&sha256(&[PASSWORD.as_bytes()])),
+    ]);
+    let encrypted = cbc::Encryptor::<Aes256>::new_from_slices(&master_key, &iv)
+        .unwrap()
+        .encrypt_padded_vec::<cipher::block_padding::Pkcs7>(payload);
+    [
+        vec![0x03, 0xd9, 0xa2, 0x9a, 0x65, 0xfb, 0x4b, 0xb5],
+        2u32.to_le_bytes().to_vec(), // AES
+        vec![0x04, 0x00, 0x03, 0x00],
+        MASTER_SEED[..16].to_vec(),
+        iv.to_vec(),
+        groups.to_le_bytes().to_vec(),
+        entries.to_le_bytes().to_vec(),
+        sha256(&[payload]),
+        KDF_SEED.to_vec(),
+        (KDF_ROUNDS as u32).to_le_bytes().to_vec(),
+        encrypted,
+    ]
+    .concat()
+}
+
+pub fn kdb_field(kind: u16, value: &[u8]) -> Vec<u8> {
+    let mut out = kind.to_le_bytes().to_vec();
+    out.extend((value.len() as u32).to_le_bytes());
+    out.extend(value);
+    out
+}
+
+pub fn kdb_group(number: u32, level: u16) -> Vec<u8> {
+    [
+        kdb_field(1, &number.to_le_bytes()),
+        kdb_field(2, b"Group\0"),
+        kdb_field(8, &level.to_le_bytes()),
+        kdb_field(0xffff, &[]),
+    ]
+    .concat()
 }
 
 /// A document with these children in its first group.
