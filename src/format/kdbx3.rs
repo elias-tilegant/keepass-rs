@@ -4,6 +4,7 @@ use crate::{
     db::{Database, DatabaseFormatError, DatabaseOpenError},
     format::{
         bytes::{u32_at_start, u64_at_start, Bytes},
+        limits::Limits,
         DatabaseVersion,
     },
     key::{DatabaseKey, DatabaseKeyError},
@@ -187,10 +188,10 @@ pub enum Kdbx3OuterHeaderError {
 
 /// Open, decrypt and parse a KeePass database from a source and a password
 pub(crate) fn parse_kdbx3(data: &[u8], db_key: &DatabaseKey) -> Result<Database, DatabaseOpenError> {
-    let (config, mut inner_decryptor, xml) = decrypt_kdbx3(data, db_key)?;
+    let (config, mut inner_decryptor, xml, limits) = decrypt_kdbx3(data, db_key)?;
 
     // Parse XML data blocks
-    let mut db = crate::format::xml_db::parse_xml(&xml, &[], &mut *inner_decryptor)
+    let mut db = crate::format::xml_db::parse_xml(&xml, Vec::new(), &mut *inner_decryptor, &limits)
         .map_err(|e| DatabaseOpenError::Format(DatabaseFormatError::Kdbx3(Kdbx3OpenError::Xml(e))))?;
 
     db.config = config;
@@ -203,7 +204,7 @@ pub(crate) fn parse_kdbx3(data: &[u8], db_key: &DatabaseKey) -> Result<Database,
 pub(crate) fn decrypt_kdbx3(
     data: &[u8],
     db_key: &DatabaseKey,
-) -> Result<(DatabaseConfig, Box<dyn Cipher>, Vec<u8>), DatabaseOpenError> {
+) -> Result<(DatabaseConfig, Box<dyn Cipher>, Vec<u8>, Limits), DatabaseOpenError> {
     let version = DatabaseVersion::parse(data)?;
     let header = parse_outer_header(data)
         .map_err(|e| DatabaseOpenError::Format(DatabaseFormatError::Kdbx3(Kdbx3OpenError::OuterHeader(e))))?;
@@ -290,9 +291,10 @@ pub(crate) fn decrypt_kdbx3(
         block_index += 1;
     }
 
-    let xml = compression.decompress(&buf)?;
+    let limits = Limits::for_size(buf.len());
+    let xml = compression.decompress(&buf, limits.bytes)?;
 
-    Ok((config, inner_decryptor, xml))
+    Ok((config, inner_decryptor, xml, limits))
 }
 
 #[derive(Debug, Error)]

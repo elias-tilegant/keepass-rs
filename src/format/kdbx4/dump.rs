@@ -14,6 +14,7 @@ use crate::{
             INNER_HEADER_BINARY_ATTACHMENTS, INNER_HEADER_END, INNER_HEADER_RANDOM_STREAM_ID,
             INNER_HEADER_RANDOM_STREAM_KEY,
         },
+        limits::{LimitError, Limits},
         variant_dictionary::VariantDictionary,
         DatabaseVersion,
     },
@@ -30,6 +31,9 @@ pub fn dump_kdbx4(
 ) -> Result<(), DatabaseSaveError> {
     if !matches!(db.config.version, DatabaseVersion::KDB4(_)) {
         return Err(DatabaseSaveError::UnsupportedVersion);
+    }
+    if db.is_nested_too_deep() {
+        return Err(LimitError::TooDeep.into());
     }
 
     // generate encryption keys and seeds on the fly when saving
@@ -65,10 +69,6 @@ pub fn dump_kdbx4(
 
     let header_sha256 = crypt::calculate_sha256(&[&header_data]);
 
-    // write out header and header hash
-    writer.write_all(&header_data)?;
-    writer.write_all(&header_sha256)?;
-
     // derive master key from composite key, transform_seed, transform_rounds and master_seed
     let key_elements = db_key.get_key_elements()?;
     let key_elements: Vec<&[u8]> = key_elements.iter().map(|v| &v[..]).collect();
@@ -81,8 +81,6 @@ pub fn dump_kdbx4(
     let header_hmac_key = hmac_block_stream::get_hmac_block_key(u64::MAX, &hmac_key);
     let header_hmac =
         crypt::calculate_hmac(&[&header_data], &header_hmac_key).expect("HMAC key always correctly sized");
-
-    writer.write_all(&header_hmac)?;
 
     // Initialize inner encryptor from inner header params
     let mut inner_cipher = db
@@ -101,7 +99,7 @@ pub fn dump_kdbx4(
     }
     .dump(&attachments, &mut payload)?;
 
-    payload.extend(xml);
+    payload.extend(&xml);
 
     let payload_compressed = db
         .config
@@ -114,6 +112,18 @@ pub fn dump_kdbx4(
         .outer_cipher_config
         .get_cipher(&master_key, &outer_iv)?
         .encrypt(&payload_compressed)?;
+
+    // What is saved has to open again, so it is measured as it will be then.
+    let limits = Limits::for_size(payload_compressed.len());
+    if payload.len() > limits.bytes || attachments.len() > limits.objects {
+        return Err(LimitError::TooLarge.into());
+    }
+    limits.check_xml(&xml)?;
+
+    // Only now, so that an error leaves nothing behind.
+    writer.write_all(&header_data)?;
+    writer.write_all(&header_sha256)?;
+    writer.write_all(&header_hmac)?;
 
     let payload_hmac = hmac_block_stream::write_hmac_block_stream(&payload_encrypted, &hmac_key);
     writer.write_all(&payload_hmac)?;

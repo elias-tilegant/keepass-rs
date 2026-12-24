@@ -23,6 +23,7 @@ use uuid::Uuid;
 use crate::{
     crypt::ciphers::Cipher,
     db::{GroupId, Value},
+    format::limits::{with_stack_for_groups, LimitError, Limits},
     format::xml_db::{
         custom_serde::cs_opt_time, entry::UnprotectError, group::Group, ids::FreeIds, meta::Meta,
         timestamp::Timestamp,
@@ -33,11 +34,16 @@ use crate::{crypt::CryptographyError, db::DatabaseSaveError};
 
 pub fn parse_xml(
     data: &[u8],
-    header_attachments: &[Value<Vec<u8>>],
+    header_attachments: Vec<Value<Vec<u8>>>,
     inner_decryptor: &mut dyn Cipher,
+    limits: &Limits,
 ) -> Result<crate::db::Database, ParseXmlError> {
-    let kdbx: KeePassFile = quick_xml::de::from_reader(data)?;
-    Ok(kdbx.xml_to_db(inner_decryptor, header_attachments)?)
+    limits.check_xml(data)?;
+    with_stack_for_groups(|| {
+        let kdbx: KeePassFile = quick_xml::de::from_reader(data)?;
+        let mut left = limits.bytes.saturating_sub(data.len());
+        Ok(kdbx.xml_to_db(inner_decryptor, header_attachments, &mut left)?)
+    })?
 }
 
 #[derive(Debug, Error)]
@@ -47,6 +53,12 @@ pub enum ParseXmlError {
 
     #[error("Error unprotecting entry: {0}")]
     Unprotect(#[from] UnprotectError),
+
+    #[error(transparent)]
+    Limit(#[from] LimitError),
+
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
 }
 
 /// Where the contents of each attachment stand in the file that is being written.
@@ -64,10 +76,10 @@ pub fn to_xml(
     let in_use = db.attachments_in_use();
     let places: AttachmentPlaces = in_use.iter().copied().zip(0..).collect();
 
-    let kdbx = KeePassFile::db_to_xml(db, &places, inner_encryptor)?;
-    let xml = quick_xml::se::to_string_with_root("KeePassFile", &kdbx)?
-        .as_bytes()
-        .to_vec();
+    let xml = with_stack_for_groups(|| -> Result<_, DatabaseSaveError> {
+        let kdbx = KeePassFile::db_to_xml(db, &places, inner_encryptor)?;
+        Ok(quick_xml::se::to_string_with_root("KeePassFile", &kdbx)?.into_bytes())
+    })??;
 
     let attachments = in_use.iter().map(|id| db.attachments[id].data.clone()).collect();
 
@@ -82,21 +94,23 @@ struct KeePassFile {
 }
 
 impl KeePassFile {
-    /// Convert from XML representation to database representation.
+    /// Convert from XML representation to database representation. The attachments in the XML may
+    /// unpack to `left` bytes, all of them together.
     fn xml_to_db(
         mut self,
         inner_decryptor: &mut dyn Cipher,
-        header_attachments: &[Value<Vec<u8>>],
+        header_attachments: Vec<Value<Vec<u8>>>,
+        left: &mut usize,
     ) -> Result<crate::db::Database, UnprotectError> {
         let mut db = crate::db::Database::new_with_root_id(GroupId::from_uuid(self.root.group.uuid.0));
 
         let mut attachments = HashMap::new();
 
         // convert header attachments (KDBX4-style) to database attachments
-        for (i, header_attachment) in header_attachments.iter().enumerate() {
+        for (i, header_attachment) in header_attachments.into_iter().enumerate() {
             let attachment = crate::db::Attachment {
                 id: crate::db::AttachmentId::new(i),
-                data: header_attachment.clone(),
+                data: header_attachment,
             };
             attachments.insert(attachment.id, attachment);
         }
@@ -106,7 +120,7 @@ impl KeePassFile {
             for binary in binaries.binaries {
                 // The number the entries refer to it by.
                 let id = crate::db::AttachmentId::new(binary.id);
-                let data = binary.xml_to_db(inner_decryptor)?;
+                let data = binary.xml_to_db(inner_decryptor, left)?;
 
                 attachments.insert(id, crate::db::Attachment { id, data });
             }
@@ -317,7 +331,7 @@ mod tests {
             entry("BAECAwQFBgcICQoLDA0ODw==", 4),
         );
         let mut cipher = crate::crypt::ciphers::PlainCipher::new(&[]).unwrap();
-        let db = parse_xml(xml.as_bytes(), &[], &mut cipher).unwrap();
+        let db = parse_xml(xml.as_bytes(), Vec::new(), &mut cipher, &Limits::for_size(0)).unwrap();
         let mut held: Vec<_> = db
             .iter_all_entries()
             .map(|entry| entry.attachment_by_name("scan.pdf").unwrap().data.get().clone())

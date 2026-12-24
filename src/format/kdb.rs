@@ -2,7 +2,7 @@ use crate::{
     config::{CompressionConfig, DatabaseConfig, InnerCipherConfig, KdfConfig, OuterCipherConfig},
     crypt::calculate_sha256,
     db::{fields, Database, DatabaseFormatError, DatabaseOpenError, GroupId, Value},
-    format::DatabaseVersion,
+    format::{limits::MAX_GROUP_DEPTH, DatabaseVersion},
     key::{DatabaseKey, DatabaseKeyError},
 };
 
@@ -157,7 +157,7 @@ fn parse_groups(
 
                 let name = parsing_name.clone().unwrap_or_else(|| String::from(""));
 
-                let parent_id: GroupId = if level <= branch.len() {
+                let parent_id: GroupId = if level <= branch.len() && level < MAX_GROUP_DEPTH {
                     branch.truncate(level);
                     *branch.last().unwrap_or(&db.root().id())
                 } else {

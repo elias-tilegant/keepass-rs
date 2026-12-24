@@ -7,10 +7,18 @@ use std::io::Read;
 #[cfg(feature = "save_kdbx4")]
 use std::io::Write;
 
+fn too_large() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        crate::format::limits::LimitError::TooLarge,
+    )
+}
+
 pub trait Compression {
     #[cfg(feature = "save_kdbx4")]
     fn compress(&self, in_buffer: &[u8]) -> Result<Vec<u8>, std::io::Error>;
-    fn decompress(&self, in_buffer: &[u8]) -> Result<Vec<u8>, std::io::Error>;
+    /// Unpack no more than this many bytes. More of them are an error.
+    fn decompress(&self, in_buffer: &[u8], limit: usize) -> Result<Vec<u8>, std::io::Error>;
 }
 
 pub struct NoCompression;
@@ -20,7 +28,10 @@ impl Compression for NoCompression {
     fn compress(&self, in_buffer: &[u8]) -> Result<Vec<u8>, std::io::Error> {
         Ok(in_buffer.to_vec())
     }
-    fn decompress(&self, in_buffer: &[u8]) -> Result<Vec<u8>, std::io::Error> {
+    fn decompress(&self, in_buffer: &[u8], limit: usize) -> Result<Vec<u8>, std::io::Error> {
+        if in_buffer.len() > limit {
+            return Err(too_large());
+        }
         Ok(in_buffer.to_vec())
     }
 }
@@ -37,10 +48,14 @@ impl Compression for GZipCompression {
         encoder.finish()?;
         Ok(res)
     }
-    fn decompress(&self, in_buffer: &[u8]) -> Result<Vec<u8>, std::io::Error> {
+    fn decompress(&self, in_buffer: &[u8], limit: usize) -> Result<Vec<u8>, std::io::Error> {
         let mut res = Vec::new();
-        let mut decoder = GzDecoder::new(in_buffer);
+        // One byte more than allowed tells that there is more.
+        let mut decoder = GzDecoder::new(in_buffer).take((limit as u64).saturating_add(1));
         decoder.read_to_end(&mut res)?;
+        if res.len() > limit {
+            return Err(too_large());
+        }
         Ok(res)
     }
 }

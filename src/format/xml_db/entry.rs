@@ -233,7 +233,7 @@ impl Entry {
             foreground_color: db.foreground_color.clone(),
             background_color: db.background_color.clone(),
             override_url: db.override_url.clone(),
-            tags: db.tags.iter().cloned().reduce(|a, b| format!("{a},{b}")),
+            tags: (!db.tags.is_empty()).then(|| db.tags.join(",")),
             times: Some(db.times.clone().into()),
             string_fields,
             binary_fields,

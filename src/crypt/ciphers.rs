@@ -12,7 +12,7 @@ use salsa20::{
 
 use crate::crypt::{calculate_sha256, CryptographyError};
 
-pub(crate) trait Cipher {
+pub(crate) trait Cipher: Send {
     #[cfg(feature = "save_kdbx4")]
     fn encrypt(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, CryptographyError>;
     fn decrypt(&mut self, ciphertext: &[u8]) -> Result<Vec<u8>, CryptographyError>;

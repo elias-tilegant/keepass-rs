@@ -4,6 +4,7 @@ pub(crate) mod kdbx3;
 pub(crate) mod kdbx4;
 
 pub(crate) mod hmac_block_stream;
+pub(crate) mod limits;
 pub(crate) mod variant_dictionary;
 pub(crate) mod xml_db;
 

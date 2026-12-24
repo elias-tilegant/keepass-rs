@@ -66,6 +66,7 @@ pub use crate::db::{
     open::{DatabaseFormatError, DatabaseOpenError},
     types::*,
 };
+pub use crate::format::limits::{LimitError, MAX_GROUP_DEPTH};
 
 #[cfg(feature = "totp")]
 pub use crate::db::otp::{TOTPAlgorithm, TOTPError, TOTP};

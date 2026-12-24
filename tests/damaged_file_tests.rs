@@ -9,7 +9,8 @@ use keepass::{
     Database,
 };
 use seal::{
-    base64, document, field, id, kdb, kdb_field, kdb_group, kdb_with_payload, key, variant, Kdbx3, Kdbx4,
+    base64, document, document_with, field, gzip, id, kdb, kdb_field, kdb_group, kdb_with_payload, key,
+    variant, Kdbx3, Kdbx4,
 };
 
 fn open(xml: impl AsRef<[u8]>) -> Result<Database, DatabaseOpenError> {
@@ -321,5 +322,193 @@ mod structure {
             .collect();
         assert_eq!(versions, [Some("before")]);
         assert_eq!(history.get_entries()[0].history, None);
+    }
+}
+
+/// A small file must not take gigabytes or run for minutes, nor go so deep that the stack ends.
+mod limits {
+    use super::*;
+    use keepass::db::MAX_GROUP_DEPTH;
+
+    /// Groups that stand in each other, so many levels below the root.
+    fn nested_groups(levels: usize) -> String {
+        let id = id(0x100);
+        let open = |level: usize| {
+            // Every group has another id, but making one takes long, and only a few are needed.
+            let id = if level <= MAX_GROUP_DEPTH + 1 {
+                seal::id(0x100 + level as u128)
+            } else {
+                id.clone()
+            };
+            format!("<Group><UUID>{id}</UUID><Name>{level}</Name>")
+        };
+        let mut xml: String = (1..=levels).map(open).collect();
+        xml.extend(std::iter::repeat_n("</Group>", levels));
+        document(&xml)
+    }
+
+    fn deepest(db: &Database) -> usize {
+        let depth = |group: keepass::db::GroupId| {
+            let mut parent = db.group(group).unwrap().parent().map(|parent| parent.id());
+            let mut depth = 0;
+            while let Some(id) = parent {
+                depth += 1;
+                parent = db.group(id).unwrap().parent().map(|parent| parent.id());
+            }
+            depth
+        };
+        db.iter_all_groups().map(|group| depth(group.id())).max().unwrap()
+    }
+
+    #[test]
+    fn groups_open_as_deep_as_in_keepass() {
+        let db = open(nested_groups(MAX_GROUP_DEPTH)).expect("opens");
+        assert_eq!(deepest(&db), MAX_GROUP_DEPTH);
+        for levels in [MAX_GROUP_DEPTH + 1, 100_000] {
+            let xml = nested_groups(levels);
+            assert!(open(&xml).is_err(), "{}", levels);
+            assert!(Database::parse(&Kdbx3::new(&xml).seal(), key()).is_err());
+        }
+
+        let kdb = |levels: usize| {
+            let groups: Vec<_> = (0..levels)
+                .map(|level| kdb_group(level as u32 + 1, level as u16))
+                .collect();
+            Database::parse(&seal::kdb(&groups, &[]), key())
+        };
+        assert_eq!(deepest(&kdb(MAX_GROUP_DEPTH).expect("opens")), MAX_GROUP_DEPTH);
+        assert!(kdb(MAX_GROUP_DEPTH + 1).is_err());
+        assert!(kdb(60_000).is_err());
+    }
+
+    #[test]
+    fn earlier_versions_in_earlier_versions() {
+        let levels = 100_000;
+        let xml = format!("<Entry><UUID>{}</UUID><History>", id(1)).repeat(levels)
+            + &"</History></Entry>".repeat(levels);
+        assert!(open(document(&xml)).is_err());
+    }
+
+    /// Nothing is made of an element nobody knows, so it may go as deep as it likes.
+    #[test]
+    fn unknown_elements_in_unknown_elements() {
+        let levels = 100_000;
+        let unknown = "<Unknown>".repeat(levels) + &"</Unknown>".repeat(levels);
+        let db = open(document_with(&unknown, &entry(1, "Mail", &unknown))).expect("opens");
+        assert_eq!(titles(db.iter_all_entries()), ["Mail"]);
+        assert!(open("<Unknown>".repeat(levels)).is_err());
+    }
+
+    /// A gzip file with so many MiB of zeros. It has about a thousandth of that and no end.
+    fn packed_zeros(mebibytes: usize) -> Vec<u8> {
+        let mut packed = Vec::with_capacity(1 << 16);
+        flate2::Compress::new(flate2::Compression::best(), false)
+            .compress_vec(&vec![0; 1 << 20], &mut packed, flate2::FlushCompress::Full)
+            .unwrap();
+        let start = [0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff];
+        [start.to_vec(), packed.repeat(mebibytes)].concat()
+    }
+
+    #[test]
+    fn a_file_that_unpacks_to_gigabytes() {
+        let bomb = packed_zeros(20_000);
+        assert!(bomb.len() < 30_000_000);
+        let file = Kdbx4::new("").seal_payload(&bomb);
+        let error = Database::parse(&file, key()).expect_err("an error").to_string();
+        assert!(error.contains("unpacks to far more"), "{}", error);
+    }
+
+    /// Attachments in a KDBX 3 file are packed once more, each for itself.
+    #[test]
+    fn attachments_that_unpack_to_gigabytes_together() {
+        let binary = format!(
+            "Compressed=\"True\">{}</Binary>",
+            base64(gzip(&vec![0; 32 << 20]))
+        );
+        let binaries: String = (0..100)
+            .map(|id| format!("<Binary ID=\"{id}\" {binary}"))
+            .collect();
+        let xml = document_with(&format!("<Binaries>{binaries}</Binaries>"), "");
+        let error = Database::parse(&Kdbx3::new(xml).seal(), key())
+            .expect_err("an error")
+            .to_string();
+        assert!(error.contains("unpacks to far more"), "{}", error);
+    }
+
+    #[test]
+    fn more_elements_than_a_file_of_this_size_can_need() {
+        let uuid = format!("<UUID>{}</UUID>", id(1));
+        for children in [
+            format!("<Entry>{uuid}</Entry>").repeat(200_000),
+            format!("<Group>{uuid}<Name/></Group>").repeat(200_000),
+            format!(
+                "<Entry>{uuid}<History>{}</History></Entry>",
+                format!("<Entry>{uuid}</Entry>").repeat(200_000)
+            ),
+            format!("<Entry>{uuid}<Tags>{}</Tags></Entry>", ",".repeat(3_000_000)),
+            format!("<Entry>{uuid}<Tags>{}</Tags></Entry>", "&#44;".repeat(3_000_000)),
+            format!(
+                "<Entry>{uuid}{}</Entry>",
+                "<String><Key/><Value/></String>".repeat(800_000)
+            ),
+        ] {
+            let error = open(document(&children)).expect_err("an error").to_string();
+            assert!(error.contains("unpacks to far more"), "{}", error);
+        }
+
+        let binaries = std::iter::repeat_n(&b""[..], 300_000);
+        let file = Kdbx4::new(document("")).with_binaries(binaries).seal();
+        assert!(Database::parse(&file, key()).is_err());
+    }
+
+    /// Many of them are fine as long as the file is as large as that takes.
+    #[test]
+    fn many_entries_with_ids_of_their_own() {
+        let entries: String = (0..110_000_u128)
+            // Ids look random, so nothing packs them.
+            .map(|number| {
+                let id = number.wrapping_mul(0x9e37_79b9_7f4a_7c15_f39c_c060_5ced_c835);
+                format!("<Entry><UUID>{}</UUID></Entry>", base64(id.to_be_bytes()))
+            })
+            .collect();
+        assert_eq!(open(document(&entries)).expect("opens").num_entries(), 110_000);
+    }
+
+    /// What would not open again is not saved, and nothing is written.
+    #[cfg(feature = "save_kdbx4")]
+    #[test]
+    fn what_is_saved_opens_again() {
+        use keepass::db::{DatabaseSaveError, LimitError};
+
+        let save = |db: &Database| {
+            let mut file = Vec::new();
+            let result = db.save(&mut file, key());
+            assert_eq!(result.is_err(), file.is_empty());
+            result.map(|()| file)
+        };
+
+        let mut db = open(nested_groups(MAX_GROUP_DEPTH)).expect("opens");
+        let file = save(&db).expect("saves");
+        assert_eq!(
+            deepest(&Database::parse(&file, key()).expect("opens")),
+            MAX_GROUP_DEPTH
+        );
+        let deepest = db
+            .iter_all_groups()
+            .find(|group| group.name == MAX_GROUP_DEPTH.to_string())
+            .map(|group| group.id())
+            .unwrap();
+        db.group_mut(deepest).unwrap().add_group();
+        assert!(matches!(
+            save(&db),
+            Err(DatabaseSaveError::Limit(LimitError::TooDeep))
+        ));
+
+        let mut db = Database::new();
+        db.root_mut().add_entry().tags = vec![String::new(); 3_000_000];
+        assert!(matches!(
+            save(&db),
+            Err(DatabaseSaveError::Limit(LimitError::TooLarge))
+        ));
     }
 }

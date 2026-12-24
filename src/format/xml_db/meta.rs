@@ -227,6 +227,7 @@ impl Binary {
     pub(crate) fn xml_to_db(
         self,
         inner_decryptor: &mut dyn crate::crypt::ciphers::Cipher,
+        left: &mut usize,
     ) -> Result<crate::db::Value<Vec<u8>>, UnprotectError> {
         let mut data = base64_engine::STANDARD.decode(self.value)?;
         let protected = self.protected.unwrap_or(false);
@@ -236,7 +237,8 @@ impl Binary {
         }
 
         if self.compressed.unwrap_or(false) {
-            data = crate::compression::GZipCompression.decompress(&data)?;
+            data = crate::compression::GZipCompression.decompress(&data, *left)?;
+            *left -= data.len();
         }
 
         let data = if protected {

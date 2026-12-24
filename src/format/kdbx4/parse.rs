@@ -18,6 +18,7 @@ use crate::{
             INNER_HEADER_BINARY_ATTACHMENTS, INNER_HEADER_END, INNER_HEADER_RANDOM_STREAM_ID,
             INNER_HEADER_RANDOM_STREAM_KEY,
         },
+        limits::{LimitError, Limits},
         variant_dictionary::VariantDictionary,
         DatabaseVersion,
     },
@@ -28,9 +29,9 @@ use super::KDBX4InnerHeader;
 
 /// Open, decrypt and parse a KeePass database from a source and key elements
 pub(crate) fn parse_kdbx4(data: &[u8], db_key: &DatabaseKey) -> Result<Database, DatabaseOpenError> {
-    let (config, header_attachments, mut inner_decryptor, xml) = decrypt_kdbx4(data, db_key)?;
+    let (config, header_attachments, mut inner_decryptor, xml, limits) = decrypt_kdbx4(data, db_key)?;
 
-    let mut db = crate::format::xml_db::parse_xml(&xml, &header_attachments, &mut *inner_decryptor)
+    let mut db = crate::format::xml_db::parse_xml(&xml, header_attachments, &mut *inner_decryptor, &limits)
         .map_err(|e| DatabaseOpenError::Format(DatabaseFormatError::Kdbx4(Kdbx4OpenError::Xml(e))))?;
 
     db.config = config;
@@ -44,7 +45,7 @@ pub(crate) fn parse_kdbx4(data: &[u8], db_key: &DatabaseKey) -> Result<Database,
 ///
 /// Returns the XML bytes (typically UTF-8). Caller can `String::from_utf8_lossy`.
 pub fn debug_decrypt_to_xml(data: &[u8], key: &DatabaseKey) -> Result<Vec<u8>, DatabaseOpenError> {
-    let (_config, _attachments, _inner, xml) = decrypt_kdbx4(data, key)?;
+    let (_config, _attachments, _inner, xml, _limits) = decrypt_kdbx4(data, key)?;
     Ok(xml)
 }
 
@@ -53,7 +54,16 @@ pub fn debug_decrypt_to_xml(data: &[u8], key: &DatabaseKey) -> Result<Vec<u8>, D
 pub(crate) fn decrypt_kdbx4(
     data: &[u8],
     db_key: &DatabaseKey,
-) -> Result<(DatabaseConfig, Vec<Value<Vec<u8>>>, Box<dyn Cipher>, Vec<u8>), DatabaseOpenError> {
+) -> Result<
+    (
+        DatabaseConfig,
+        Vec<Value<Vec<u8>>>,
+        Box<dyn Cipher>,
+        Vec<u8>,
+        Limits,
+    ),
+    DatabaseOpenError,
+> {
     let version = DatabaseVersion::parse(data)?;
 
     // parse header
@@ -124,17 +134,22 @@ pub(crate) fn decrypt_kdbx4(
         .get_cipher(&master_key, &outer_header.outer_iv)?
         .decrypt(&payload_encrypted)?;
 
-    let payload = outer_header
+    drop(payload_encrypted);
+
+    let limits = Limits::for_size(payload_compressed.len());
+    let mut payload = outer_header
         .compression_config
         .get_compression()
-        .decompress(&payload_compressed)?;
+        .decompress(&payload_compressed, limits.bytes)?;
+    drop(payload_compressed);
 
     // KDBX4 has inner header, too - parse it
-    let (header_attachments, inner_header, body_start) = parse_inner_header(&payload)
+    let (header_attachments, inner_header, body_start) = parse_inner_header(&payload, &limits)
         .map_err(|e| DatabaseOpenError::Format(DatabaseFormatError::Kdbx4(Kdbx4OpenError::InnerHeader(e))))?;
 
     // after inner header is one XML document
-    let xml = &payload[body_start..];
+    payload.drain(..body_start);
+    let xml = payload;
 
     // initialize the inner decryptor
     let inner_decryptor = inner_header
@@ -150,7 +165,7 @@ pub(crate) fn decrypt_kdbx4(
         public_custom_data: outer_header.public_custom_data,
     };
 
-    Ok((config, header_attachments, inner_decryptor, xml.to_vec()))
+    Ok((config, header_attachments, inner_decryptor, xml, limits))
 }
 
 fn parse_outer_header(data: &[u8]) -> Result<(KDBX4OuterHeader, usize), Kdbx4OuterHeaderError> {
@@ -288,6 +303,7 @@ pub enum Kdbx4OuterHeaderError {
 #[allow(clippy::type_complexity)]
 fn parse_inner_header(
     data: &[u8],
+    limits: &Limits,
 ) -> Result<(Vec<Value<Vec<u8>>>, KDBX4InnerHeader, usize), Kdbx4InnerHeaderError> {
     let mut fields = Bytes::new(data);
 
@@ -324,6 +340,9 @@ fn parse_inner_header(
                 };
 
                 header_attachments.push(data);
+                if header_attachments.len() > limits.objects {
+                    return Err(LimitError::TooLarge.into());
+                }
             }
 
             _ => {
@@ -351,6 +370,9 @@ fn parse_inner_header(
 pub enum Kdbx4InnerHeaderError {
     #[error("Unexpected end of file while parsing inner header")]
     UnexpectedEof,
+
+    #[error(transparent)]
+    Limit(#[from] LimitError),
 
     #[error(transparent)]
     InnerCipherConfig(#[from] crate::config::InnerCipherConfigError),
