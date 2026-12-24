@@ -42,10 +42,11 @@ pub fn parse_xml(
     inner_decryptor: &mut dyn Cipher,
     mut left: usize,
 ) -> Result<crate::db::Database, ParseXmlError> {
-    check_xml(&xml, header_attachments.len())?;
     // Nothing after this line has the cipher.
     let plain = protected::unprotect(&xml, inner_decryptor, &mut left)?;
     drop(xml);
+    // Not before: a text that is encrypted does not show what becomes of it.
+    check_xml(&plain, header_attachments.len())?;
     with_stack_for_groups(|| {
         // As text and not as bytes: from those every value would be copied twice on its way.
         let text = std::str::from_utf8(&plain)

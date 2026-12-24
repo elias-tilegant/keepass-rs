@@ -645,6 +645,32 @@ mod limits {
         assert!(is_too_large(Database::parse(&file, key())));
     }
 
+    /// A text that is encrypted once more shows only then how much becomes of it.
+    #[test]
+    fn tags_that_are_encrypted() {
+        let open = |tags: usize| {
+            let tags = "a,".repeat(tags - 1) + "a";
+            let tags = format!("<Tags Protected=\"True\">{{{{{tags}}}}}</Tags>");
+            let xml = document(&entry(1, "Server", &tags));
+            let file = Kdbx4::protected(&xml, seal::InnerStream::ChaCha20).seal();
+            Database::parse(&file, key())
+        };
+        assert!(is_too_large(open(3_200_000)));
+
+        for count in [3, 3_000_000] {
+            let db = open(count).expect("opens");
+            let tags = |db: &Database| db.iter_all_entries().next().unwrap().tags.clone();
+            assert_eq!(tags(&db).len(), count);
+            #[cfg(feature = "save_kdbx4")]
+            {
+                let mut saved = Vec::new();
+                db.save(&mut saved, key()).expect("what opened can be saved");
+                let again = Database::parse(&saved, key()).expect("opens again");
+                assert!(tags(&again) == tags(&db));
+            }
+        }
+    }
+
     /// What real vaults have, however well it packs.
     #[test]
     fn a_large_vault_opens() {
