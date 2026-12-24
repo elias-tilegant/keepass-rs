@@ -47,7 +47,11 @@ pub fn parse_xml(
     let plain = protected::unprotect(&xml, inner_decryptor)?;
     drop(xml);
     with_stack_for_groups(|| {
-        let kdbx: KeePassFile = quick_xml::de::from_reader(plain.as_slice())?;
+        // As text and not as bytes: from those every value would be copied twice on its way.
+        let text = std::str::from_utf8(&plain)
+            .map_err(|error| quick_xml::Error::from(quick_xml::encoding::EncodingError::from(error)))
+            .map_err(quick_xml::DeError::from)?;
+        let kdbx: KeePassFile = quick_xml::de::from_str(text)?;
         drop(plain);
         kdbx.xml_to_db(header_attachments, &mut left)
     })?
