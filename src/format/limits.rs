@@ -73,12 +73,52 @@ fn size_of(element: &[u8], in_history: bool) -> usize {
 }
 
 const SIZE_OF_ATTACHMENT: usize = 256;
-const SIZE_OF_TAG: usize = 32;
+const SIZE_OF_TAG: usize = 256;
 
-/// Every tag becomes a text of its own.
-fn size_of_tags(text: &[u8]) -> usize {
-    let commas = text.iter().filter(|byte| **byte == b',').count();
-    commas.saturating_mul(SIZE_OF_TAG)
+/// The text of an element, to tell how much memory it takes.
+///
+/// Whoever uses the database has the current texts in it several times: to show them, to search
+/// them and to compare them with another version of the same database. The size of the element
+/// covers a short one, so that a time or an id does not count.
+#[derive(Default)]
+struct Text {
+    /// The contents of an attachment or of an icon. Those are there once, and a real vault can have
+    /// a lot of them.
+    is_file: bool,
+    /// Every tag becomes a text of its own.
+    is_tags: bool,
+    /// How long it is without the ways to write a character, which can change when it is saved.
+    length: usize,
+    commas: usize,
+}
+
+impl Text {
+    fn of(element: &[u8]) -> Self {
+        Text {
+            is_file: matches!(element, b"Binary" | b"Data"),
+            is_tags: element == b"Tags",
+            ..Text::default()
+        }
+    }
+
+    fn add(&mut self, part: &[u8]) {
+        if self.is_tags {
+            self.commas += part.iter().filter(|byte| **byte == b',').count();
+        }
+        self.length += part.len();
+    }
+
+    fn size(&self, in_history: bool) -> usize {
+        if self.is_file {
+            return 0;
+        }
+        let copies = if in_history { 1 } else { 6 };
+        let tags = self.commas.saturating_mul(SIZE_OF_TAG);
+        self.length
+            .saturating_sub(64)
+            .saturating_mul(copies)
+            .saturating_add(tags)
+    }
 }
 
 /// Whether there may be this many attachments.
@@ -99,7 +139,7 @@ pub(crate) fn check_xml(xml: &[u8], attachments: usize) -> Result<(), LimitError
     // How many elements are open where the reader is.
     let (mut open, mut open_groups, mut open_entries) = (0_usize, 0_usize, 0_usize);
     let mut memory = attachments.saturating_mul(SIZE_OF_ATTACHMENT);
-    let mut in_tags = false;
+    let mut text = Text::default();
     // Names count without their prefix, as for the code that reads them.
     loop {
         match reader.read_event() {
@@ -112,31 +152,33 @@ pub(crate) fn check_xml(xml: &[u8], attachments: usize) -> Result<(), LimitError
                     b"Entry" => open_entries += 1,
                     _ => {}
                 }
-                in_tags = name.as_ref() == b"Tags";
+                memory = memory.saturating_add(text.size(open_entries > 1));
+                text = Text::of(name.as_ref());
             }
             Ok(Event::Empty(element)) => {
                 memory = memory.saturating_add(size_of(element.local_name().as_ref(), open_entries > 0));
             }
             Ok(Event::End(element)) => {
                 open = open.saturating_sub(1);
+                memory = memory.saturating_add(text.size(open_entries > 1));
+                text = Text::default();
                 match element.local_name().as_ref() {
                     b"Group" => open_groups = open_groups.saturating_sub(1),
                     b"Entry" => open_entries = open_entries.saturating_sub(1),
                     _ => {}
                 }
-                in_tags = false;
                 // What comes after the document is not read. It can be the padding of a cipher.
                 if open == 0 {
                     return Ok(());
                 }
             }
-            Ok(Event::Text(text)) if in_tags => {
-                memory = memory.saturating_add(size_of_tags(&text));
-            }
-            Ok(Event::CData(text)) if in_tags => {
-                memory = memory.saturating_add(size_of_tags(&text));
-            }
-            Ok(Event::GeneralRef(_)) if in_tags => memory = memory.saturating_add(SIZE_OF_TAG),
+            Ok(Event::Text(part)) => text.add(&part),
+            Ok(Event::CData(part)) => text.add(&part),
+            Ok(Event::GeneralRef(name)) => match name.resolve_char_ref() {
+                Ok(Some(character)) => text.add(character.encode_utf8(&mut [0; 4]).as_bytes()),
+                // One of the five with a name, such as `amp`.
+                _ => text.add(b"&"),
+            },
             Ok(Event::Eof) | Err(_) => return Ok(()),
             Ok(_) => {}
         }
@@ -147,6 +189,33 @@ pub(crate) fn check_xml(xml: &[u8], attachments: usize) -> Result<(), LimitError
         }
         if memory > MOST_MEMORY {
             return Err(LimitError::TooLarge);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// There is more than one way to write a text, and saving can choose another one. What was
+    /// opened has to fit all the same.
+    #[test]
+    fn a_text_is_as_long_as_its_characters() {
+        // Leaves room for 1.95 million characters.
+        let fields = "<String/>".repeat(3_100_000);
+        let check = |notes: String| {
+            let xml = format!("<Entry><Value>{}</Value>{}</Entry>", notes, fields);
+            check_xml(xml.as_bytes(), 0)
+        };
+        for ten in [
+            "aaaaaaaaaa",
+            "&#97;&#x61;aaaaaaaa",
+            "&quot;&amp;aaaaaaaa",
+            "aaaaa<!-- -->aaaaa",
+            "<![CDATA[aaaaaaaaa]]>a",
+        ] {
+            assert_eq!(check(ten.repeat(190_000)), Ok(()), "{}", ten);
+            assert_eq!(check(ten.repeat(200_000)), Err(LimitError::TooLarge), "{}", ten);
         }
     }
 }

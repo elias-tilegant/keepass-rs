@@ -612,11 +612,15 @@ mod limits {
                 "<Entry>{uuid}<History>{}</History></Entry>",
                 format!("<Entry>{uuid}</Entry>").repeat(800_000)
             ),
-            format!("<Entry>{uuid}<Tags>{}</Tags></Entry>", ",".repeat(26_000_000)),
-            format!("<Entry>{uuid}<Tags>{}</Tags></Entry>", "&#44;".repeat(26_000_000)),
+            format!("<Entry>{uuid}<Tags>{}</Tags></Entry>", ",".repeat(3_200_000)),
+            format!("<Entry>{uuid}<Tags>{}</Tags></Entry>", "&#44;".repeat(3_200_000)),
             format!(
                 "<Entry>{uuid}{}</Entry>",
                 "<String><Key/><Value/></String>".repeat(3_200_000)
+            ),
+            format!(
+                "<Entry>{uuid}<String><Key>Notes</Key><Value>{}</Value></String></Entry>",
+                "a".repeat(140_000_000)
             ),
         ] {
             let what: String = children.chars().take(80).collect();
@@ -747,7 +751,7 @@ mod limits {
         ));
 
         let mut db = Database::new();
-        db.root_mut().add_entry().tags = vec![String::new(); 26_000_000];
+        db.root_mut().add_entry().tags = vec![String::new(); 3_200_000];
         assert!(matches!(
             save(&db),
             Err(DatabaseSaveError::Limit(LimitError::TooLarge))
