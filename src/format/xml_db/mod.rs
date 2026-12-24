@@ -8,6 +8,7 @@
 pub mod custom_serde;
 pub mod entry;
 pub mod group;
+mod ids;
 pub mod meta;
 pub mod times;
 pub mod timestamp;
@@ -23,7 +24,8 @@ use crate::{
     crypt::ciphers::Cipher,
     db::{GroupId, Value},
     format::xml_db::{
-        custom_serde::cs_opt_time, entry::UnprotectError, group::Group, meta::Meta, timestamp::Timestamp,
+        custom_serde::cs_opt_time, entry::UnprotectError, group::Group, ids::FreeIds, meta::Meta,
+        timestamp::Timestamp,
     },
 };
 #[cfg(feature = "save_kdbx4")]
@@ -139,9 +141,13 @@ impl KeePassFile {
             })
             .unwrap_or_default();
 
-        self.root
-            .group
-            .xml_to_db_handle(db.root_mut(), &attachments, &custom_icons, inner_decryptor)?;
+        self.root.group.xml_to_db_handle(
+            db.root_mut(),
+            &attachments,
+            &custom_icons,
+            &mut Ids::default(),
+            inner_decryptor,
+        )?;
 
         db.attachments = attachments;
         db.custom_icons = custom_icons;
@@ -191,6 +197,13 @@ impl KeePassFile {
             },
         })
     }
+}
+
+/// Entries and groups count apart: KeePass keeps an entry and a group with the same id as they are.
+#[derive(Default)]
+pub(crate) struct Ids {
+    pub(crate) entries: FreeIds,
+    pub(crate) groups: FreeIds,
 }
 
 /// A UUID deserialized from a Base64 string.

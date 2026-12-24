@@ -23,6 +23,13 @@ fn entry(number: u128, title: &str, more: &str) -> String {
     )
 }
 
+fn group(number: u128, name: &str, children: &str) -> String {
+    format!(
+        "<Group><UUID>{}</UUID><Name>{name}</Name>{children}</Group>",
+        id(number)
+    )
+}
+
 fn titles<'a>(entries: impl Iterator<Item = EntryRef<'a>>) -> Vec<String> {
     let mut titles: Vec<String> = entries
         .map(|entry| entry.get(fields::TITLE).unwrap_or_default().to_string())
@@ -256,5 +263,63 @@ mod headers {
             .with_keyfile(&mut key_file.as_bytes())
             .unwrap();
         assert!(Database::parse(&kdb(&[], &[]), key).is_err());
+    }
+}
+
+mod structure {
+    use super::*;
+
+    /// Two entries or two groups with one id are both kept, and they get the same ids each time.
+    #[test]
+    fn an_id_that_is_there_twice() {
+        let xml = document(
+            &[
+                entry(1, "one", ""),
+                entry(1, "two", ""),
+                entry(1, "three", ""),
+                group(2, "A", &entry(3, "in A", "")),
+                group(2, "B", &entry(1, "in B", "")),
+                group(0, "has the id of the root", ""),
+            ]
+            .concat(),
+        );
+        let db = open(&xml).expect("opens");
+        assert_eq!(
+            titles(db.iter_all_entries()),
+            ["in A", "in B", "one", "three", "two"]
+        );
+        assert_eq!(db.num_groups(), 4);
+        let b = db.root().group_by_name("B").map(|group| titles(group.entries()));
+        assert_eq!(b, Some(vec!["in B".to_string()]));
+
+        let again = open(&xml).expect("opens");
+        let ids = |db: &Database| {
+            let mut ids: Vec<_> = db
+                .iter_all_entries()
+                .map(|entry| (entry.get(fields::TITLE).unwrap().to_string(), entry.id().uuid()))
+                .collect();
+            ids.sort();
+            ids
+        };
+        assert_eq!(ids(&db), ids(&again));
+    }
+
+    /// An earlier version has no earlier versions of its own.
+    #[test]
+    fn a_history_in_a_history() {
+        let inner = entry(1, "a", "") + &entry(1, "b", "") + &entry(1, "c", "");
+        let version = entry(1, "before", &format!("<History>{inner}</History>"));
+        let xml = document(&entry(1, "now", &format!("<History>{version}</History>")));
+        let db = open(xml).expect("opens");
+        let entry = db.iter_all_entries().next().expect("entry");
+        assert_eq!(entry.get(fields::TITLE), Some("now"));
+        let history = entry.history.as_ref().expect("history");
+        let versions: Vec<_> = history
+            .get_entries()
+            .iter()
+            .map(|v| v.get(fields::TITLE))
+            .collect();
+        assert_eq!(versions, [Some("before")]);
+        assert_eq!(history.get_entries()[0].history, None);
     }
 }

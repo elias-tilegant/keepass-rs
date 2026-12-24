@@ -132,9 +132,17 @@ impl Entry {
         if let Some(h) = self.history {
             target.history = Some(crate::db::History { entries: Vec::new() });
 
-            for (i, e) in h.entries.into_iter().enumerate() {
-                let mut he = crate::db::Entry::with_id(EntryId::from_uuid(e.uuid.0), target.parent);
-                he.history = None; // history entries cannot have their own history
+            for (i, mut e) in h.entries.into_iter().enumerate() {
+                // An earlier version has the id of its entry, also where that got a new one.
+                let id = if e.uuid == self.uuid {
+                    target.id()
+                } else {
+                    EntryId::from_uuid(e.uuid.0)
+                };
+                let mut he = crate::db::Entry::with_id(id, target.parent);
+                // history entries cannot have their own history, as in KeePass
+                he.history = None;
+                e.history = None;
                 target.history.as_mut().unwrap().entries.push(he);
 
                 e.xml_to_db_handle(
