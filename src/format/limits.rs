@@ -15,6 +15,10 @@ pub const MAX_GROUP_DEPTH: usize = 126;
 /// in an entry, but some have had earlier versions in those too.
 const MAX_ENTRY_DEPTH: usize = 20;
 
+/// How deep elements can stand in each other, whatever they are. Whoever reads the document keeps
+/// something for each one that is not closed yet.
+pub(crate) const MAX_OPEN_ELEMENTS: usize = 1_000_000;
+
 /// How much larger than the file may be what it unpacks to. An attachment of 250 MB fits, also as
 /// the third more that it is in the XML of a KDBX 3 file.
 const MOST_UNPACKED: usize = 512 * 1024 * 1024;
@@ -184,7 +188,7 @@ pub(crate) fn check_xml(xml: &[u8], attachments: usize) -> Result<(), LimitError
         }
         // The first group is not counted. An entry has its earlier versions in it, and what
         // those have in them is not read.
-        if open_groups > 1 + MAX_GROUP_DEPTH || open_entries > MAX_ENTRY_DEPTH {
+        if open_groups > 1 + MAX_GROUP_DEPTH || open_entries > MAX_ENTRY_DEPTH || open > MAX_OPEN_ELEMENTS {
             return Err(LimitError::TooDeep);
         }
         if memory > MOST_MEMORY {

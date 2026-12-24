@@ -532,6 +532,19 @@ mod limits {
         assert!(open("<Unknown>".repeat(levels)).is_err());
     }
 
+    /// Whoever reads the document keeps something for each element that is not closed yet.
+    #[test]
+    fn millions_of_elements_in_each_other() {
+        let levels = 1_100_000;
+        let unknown = "<a>".repeat(levels);
+        for xml in [document(&(unknown.clone() + &"</a>".repeat(levels))), unknown] {
+            assert!(matches!(
+                open(&xml),
+                Err(DatabaseOpenError::Limit(LimitError::TooDeep))
+            ));
+        }
+    }
+
     /// A gzip file with so many MiB of zeros. It has about a thousandth of that and no end.
     fn packed_zeros(mebibytes: usize) -> Vec<u8> {
         let mut packed = Vec::with_capacity(1 << 16);

@@ -16,7 +16,10 @@ use quick_xml::{
 use thiserror::Error;
 use zeroize::Zeroizing;
 
-use crate::crypt::{ciphers::Cipher, CryptographyError};
+use crate::{
+    crypt::{ciphers::Cipher, CryptographyError},
+    format::limits::{LimitError, MAX_OPEN_ELEMENTS},
+};
 
 #[derive(Debug, Error)]
 pub enum UnprotectError {
@@ -28,6 +31,9 @@ pub enum UnprotectError {
 
     #[error("A protected value holds something other than text")]
     NotText,
+
+    #[error(transparent)]
+    Limit(#[from] LimitError),
 
     #[error(transparent)]
     Xml(#[from] quick_xml::Error),
@@ -87,11 +93,16 @@ pub(super) fn unprotect(xml: &[u8], cipher: &mut dyn Cipher) -> Result<Zeroizing
                 writer.write_event(Event::End(end))?;
                 continue;
             }
-            Event::Start(element) => open.push(match element.local_name().as_ref() {
-                b"String" => Parent::Field,
-                b"Binaries" => Parent::Attachments,
-                _ => Parent::Other,
-            }),
+            Event::Start(element) => {
+                open.push(match element.local_name().as_ref() {
+                    b"String" => Parent::Field,
+                    b"Binaries" => Parent::Attachments,
+                    _ => Parent::Other,
+                });
+                if open.len() > MAX_OPEN_ELEMENTS {
+                    return Err(LimitError::TooDeep.into());
+                }
+            }
             Event::End(_) => {
                 open.pop();
             }

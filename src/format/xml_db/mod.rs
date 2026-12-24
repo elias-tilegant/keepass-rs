@@ -80,6 +80,7 @@ impl ParseXmlError {
     pub(crate) fn limit(&self) -> Option<LimitError> {
         match self {
             ParseXmlError::Limit(limit)
+            | ParseXmlError::Unprotect(UnprotectError::Limit(limit))
             | ParseXmlError::Attachment(AttachmentError::Unpack(UnpackError::Limit(limit))) => Some(*limit),
             _ => None,
         }
