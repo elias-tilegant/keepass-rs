@@ -1,16 +1,18 @@
 use std::collections::HashMap;
 
 use base64::{engine::general_purpose as base64_engine, Engine as _};
-use thiserror::Error;
+use zeroize::{Zeroize, Zeroizing};
 
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature = "save_kdbx4")]
+use crate::crypt::{ciphers::Cipher, CryptographyError};
 use crate::{
-    crypt::{ciphers::Cipher, CryptographyError},
-    db::{AttachmentId, Color, EntryId, GroupId},
+    db::{AttachmentId, Color, EntryId, GroupId, Value},
     format::xml_db::{
         custom_serde::{cs_bool, cs_opt_autotype_obfuscation, cs_opt_bool, cs_opt_fromstr, cs_opt_string},
         meta::CustomData,
+        protected::UnprotectError,
         times::Times,
         UUID,
     },
@@ -84,7 +86,6 @@ impl Entry {
         mut target: crate::db::EntryMut,
         attachments: &HashMap<crate::db::AttachmentId, crate::db::Attachment>,
         custom_icons: &HashMap<crate::db::CustomIconId, crate::db::CustomIcon>,
-        inner_decryptor: &mut dyn Cipher,
     ) -> Result<(), UnprotectError> {
         target.icon = if let Some(ci) = self.custom_icon_uuid.and_then(|ci| {
             let icon_id = crate::db::CustomIconId::from_uuid(ci.0);
@@ -106,16 +107,7 @@ impl Entry {
         target.times = self.times.map(|t| t.into()).unwrap_or_default();
 
         for field in self.string_fields {
-            if let Some(fval) = &field.value.value {
-                let value = if field.value.protected {
-                    let fval = base64_engine::STANDARD.decode(fval)?;
-                    let fval = inner_decryptor.decrypt(&fval)?;
-                    let fval = String::from_utf8_lossy(&fval).to_string();
-
-                    crate::db::Value::protected(fval)
-                } else {
-                    crate::db::Value::unprotected(fval)
-                };
+            if let Some(value) = field.value.into_value()? {
                 target.fields.insert(field.key, value);
             }
         }
@@ -140,17 +132,13 @@ impl Entry {
                     EntryId::from_uuid(e.uuid.0)
                 };
                 let mut he = crate::db::Entry::with_id(id, target.parent);
-                // history entries cannot have their own history, as in KeePass
+                // An earlier version has none of its own, as in KeePass. The values in it were
+                // decrypted with all the others, so nothing after them comes out wrong.
                 he.history = None;
                 e.history = None;
                 target.history.as_mut().unwrap().entries.push(he);
 
-                e.xml_to_db_handle(
-                    target.historical(i).unwrap(),
-                    attachments,
-                    custom_icons,
-                    inner_decryptor,
-                )?;
+                e.xml_to_db_handle(target.historical(i).unwrap(), attachments, custom_icons)?;
             }
         }
 
@@ -246,18 +234,6 @@ impl Entry {
     }
 }
 
-#[derive(Debug, Error)]
-pub enum UnprotectError {
-    #[error("Error base64 decoding protected value: {0}")]
-    Base64(#[from] base64::DecodeError),
-
-    #[error("Error decrypting protected value: {0}")]
-    Decrypt(#[from] CryptographyError),
-
-    #[error(transparent)]
-    Io(#[from] std::io::Error),
-}
-
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct StringField {
@@ -272,6 +248,32 @@ pub struct StringValue {
 
     #[serde(default, rename = "$value", with = "cs_opt_string")]
     value: Option<String>,
+}
+
+impl StringValue {
+    /// The text of the field, or nothing if it has none.
+    fn into_value(mut self) -> Result<Option<Value<String>>, UnprotectError> {
+        let text = match self.value.take() {
+            Some(text) => text,
+            None => return Ok(None),
+        };
+        if !self.protected {
+            return Ok(Some(Value::unprotected(text)));
+        }
+        // It is decrypted already, but still in Base64.
+        let bytes = base64_engine::STANDARD.decode(&*Zeroizing::new(text))?;
+        let text = String::from_utf8(bytes)
+            .unwrap_or_else(|error| String::from_utf8_lossy(&Zeroizing::new(error.into_bytes())).into_owned());
+        Ok(Some(Value::protected(text)))
+    }
+}
+
+impl Drop for StringValue {
+    fn drop(&mut self) {
+        if self.protected {
+            self.value.zeroize();
+        }
+    }
 }
 
 impl Serialize for StringValue {
@@ -412,7 +414,7 @@ mod tests {
 
         let deserialized: Test<StringField> = quick_xml::de::from_str(xml).unwrap();
         assert_eq!(deserialized.0.key, "Title");
-        assert_eq!(deserialized.0.value.value.unwrap(), "Example Title");
+        assert_eq!(deserialized.0.value.value.as_deref(), Some("Example Title"));
         assert_eq!(deserialized.0.value.protected, false);
 
         let xml_protected = r#"<String>
@@ -422,7 +424,10 @@ mod tests {
 
         let deserialized_protected: Test<StringField> = quick_xml::de::from_str(xml_protected).unwrap();
         assert_eq!(deserialized_protected.0.key, "Password");
-        assert_eq!(deserialized_protected.0.value.value.unwrap(), "cGFzc3dvcmQ=");
+        assert_eq!(
+            deserialized_protected.0.value.value.as_deref(),
+            Some("cGFzc3dvcmQ=")
+        );
         assert_eq!(deserialized_protected.0.value.protected, true);
     }
 

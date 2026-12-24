@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
+use thiserror::Error;
 
 use base64::{engine::general_purpose as base64_engine, Engine as _};
 
@@ -9,7 +10,6 @@ use crate::{
     db::Color,
     format::xml_db::{
         custom_serde::{cs_base64, cs_opt_bool, cs_opt_fromstr, cs_opt_string, cs_opt_time},
-        entry::UnprotectError,
         timestamp::Timestamp,
         UUID,
     },
@@ -223,18 +223,21 @@ pub struct Binary {
     pub protected: Option<bool>,
 }
 
-impl Binary {
-    pub(crate) fn xml_to_db(
-        self,
-        inner_decryptor: &mut dyn crate::crypt::ciphers::Cipher,
-        left: &mut usize,
-    ) -> Result<crate::db::Value<Vec<u8>>, UnprotectError> {
-        let mut data = base64_engine::STANDARD.decode(self.value)?;
-        let protected = self.protected.unwrap_or(false);
+/// Why an attachment in the XML of a KDBX 3 file cannot be read.
+#[derive(Debug, Error)]
+pub enum AttachmentError {
+    #[error(transparent)]
+    Base64(#[from] base64::DecodeError),
 
-        if protected {
-            data = inner_decryptor.decrypt(&data)?;
-        }
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+}
+
+impl Binary {
+    /// The contents, which may unpack to `left` bytes. They are decrypted already.
+    pub(crate) fn xml_to_db(self, left: &mut usize) -> Result<crate::db::Value<Vec<u8>>, AttachmentError> {
+        let protected = self.protected.unwrap_or(false);
+        let mut data = base64_engine::STANDARD.decode(self.value)?;
 
         if self.compressed.unwrap_or(false) {
             data = crate::compression::GZipCompression.decompress(&data, *left)?;

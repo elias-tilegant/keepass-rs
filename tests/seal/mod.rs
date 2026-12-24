@@ -9,6 +9,7 @@ use chacha20::ChaCha20;
 use cipher::{BlockCipherEncrypt, BlockModeEncrypt, KeyInit, KeyIvInit, StreamCipher};
 use hmac::{Hmac, Mac};
 use keepass::DatabaseKey;
+use salsa20::Salsa20;
 use sha2::{Digest, Sha256, Sha512};
 use std::{convert::TryInto, io::Write};
 
@@ -55,6 +56,55 @@ fn chacha20(key: &[u8], data: &[u8]) -> Vec<u8> {
         .unwrap()
         .apply_keystream(&mut data);
     data
+}
+
+/// The ciphers a file can encrypt single values with.
+#[derive(Clone, Copy, Debug)]
+pub enum InnerStream {
+    Salsa20,
+    ChaCha20,
+}
+
+impl InnerStream {
+    pub const ALL: [InnerStream; 2] = [InnerStream::Salsa20, InnerStream::ChaCha20];
+
+    /// Its number in the header.
+    fn number(self) -> [u8; 4] {
+        match self {
+            InnerStream::Salsa20 => 2_u32,
+            InnerStream::ChaCha20 => 3,
+        }
+        .to_le_bytes()
+    }
+
+    /// Encrypt what stands between `{{` and `}}`, one after the other as it stands in the document.
+    /// `{{base64:` stands in front of bytes in Base64.
+    pub fn protect(self, xml: &str) -> String {
+        let hash = sha512(&[&INNER_KEY]);
+        let mut salsa20 = Salsa20::new_from_slices(
+            &sha256(&[&INNER_KEY]),
+            &[0xe8, 0x30, 0x09, 0x4b, 0x97, 0x20, 0x5d, 0x2a],
+        )
+        .unwrap();
+        let mut chacha20 = ChaCha20::new_from_slices(&hash[..32], &hash[32..44]).unwrap();
+
+        let mut parts = xml.split("{{");
+        let mut out = parts.next().unwrap().to_string();
+        for part in parts {
+            let (value, rest) = part.split_once("}}").unwrap();
+            let mut value = match value.strip_prefix("base64:") {
+                Some(bytes) => STANDARD.decode(bytes).unwrap(),
+                None => value.as_bytes().to_vec(),
+            };
+            match self {
+                InnerStream::Salsa20 => salsa20.apply_keystream(&mut value),
+                InnerStream::ChaCha20 => chacha20.apply_keystream(&mut value),
+            }
+            out += &base64(value);
+            out += rest;
+        }
+        out
+    }
 }
 
 fn composite_key() -> Vec<u8> {
@@ -124,6 +174,13 @@ impl Kdbx4 {
             .concat(),
             xml: xml.as_ref().to_vec(),
         }
+    }
+
+    /// A file with this document, its values in `{{` and `}}` encrypted with this cipher.
+    pub fn protected(xml: &str, stream: InnerStream) -> Self {
+        let mut file = Self::new(stream.protect(xml));
+        file.inner_header[5..9].copy_from_slice(&stream.number());
+        file
     }
 
     pub fn kdf_parameters() -> Vec<u8> {
@@ -200,6 +257,15 @@ impl Kdbx3 {
             header: Self::header_with_stream_start(&STREAM_START),
             xml: xml.as_ref().to_vec(),
         }
+    }
+
+    /// A file with this document, its values in `{{` and `}}` encrypted with this cipher.
+    pub fn protected(xml: &str, stream: InnerStream) -> Self {
+        let mut file = Self::new(stream.protect(xml));
+        // Only the end field stands after it, with four bytes of its own.
+        let end = file.header.len() - 7;
+        file.header[end - 4..end].copy_from_slice(&stream.number());
+        file
     }
 
     pub fn header_with_stream_start(stream_start: &[u8]) -> Vec<u8> {

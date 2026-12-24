@@ -31,7 +31,7 @@ use super::KDBX4InnerHeader;
 pub(crate) fn parse_kdbx4(data: &[u8], db_key: &DatabaseKey) -> Result<Database, DatabaseOpenError> {
     let (config, header_attachments, mut inner_decryptor, xml, limits) = decrypt_kdbx4(data, db_key)?;
 
-    let mut db = crate::format::xml_db::parse_xml(&xml, header_attachments, &mut *inner_decryptor, &limits)
+    let mut db = crate::format::xml_db::parse_xml(xml, header_attachments, &mut *inner_decryptor, &limits)
         .map_err(|e| DatabaseOpenError::Format(DatabaseFormatError::Kdbx4(Kdbx4OpenError::Xml(e))))?;
 
     db.config = config;

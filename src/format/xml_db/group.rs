@@ -3,13 +3,13 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "save_kdbx4")]
-use crate::crypt::CryptographyError;
+use crate::crypt::{ciphers::Cipher, CryptographyError};
 use crate::{
-    crypt::ciphers::Cipher,
     db::{EntryId, GroupId},
     format::xml_db::{
         custom_serde::{cs_opt_bool, cs_opt_fromstr, cs_opt_string},
-        entry::{Entry, UnprotectError},
+        entry::Entry,
+        protected::UnprotectError,
         times::Times,
         Ids, UUID,
     },
@@ -84,7 +84,6 @@ impl Group {
         attachments: &HashMap<crate::db::AttachmentId, crate::db::Attachment>,
         custom_icons: &HashMap<crate::db::CustomIconId, crate::db::CustomIcon>,
         ids: &mut Ids,
-        inner_decryptor: &mut dyn Cipher,
     ) -> Result<(), UnprotectError> {
         target.name = self.name;
         target.notes = self.notes;
@@ -127,14 +126,14 @@ impl Group {
                     let taken = |id| groups.contains_key(&GroupId::from_uuid(id));
                     let id = GroupId::from_uuid(ids.groups.get(g.uuid.0, taken));
                     let new_group = target.add_group_with_id(id);
-                    g.xml_to_db_handle(new_group, attachments, custom_icons, ids, inner_decryptor)?;
+                    g.xml_to_db_handle(new_group, attachments, custom_icons, ids)?;
                 }
                 GroupOrEntry::Entry(e) => {
                     let entries = &target.database_mut().entries;
                     let taken = |id| entries.contains_key(&EntryId::from_uuid(id));
                     let id = EntryId::from_uuid(ids.entries.get(e.uuid.0, taken));
                     let new_entry = target.add_entry_with_id(id);
-                    e.xml_to_db_handle(new_entry, attachments, custom_icons, inner_decryptor)?;
+                    e.xml_to_db_handle(new_entry, attachments, custom_icons)?;
                 }
             }
         }

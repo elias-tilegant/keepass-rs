@@ -10,6 +10,7 @@ pub mod entry;
 pub mod group;
 mod ids;
 pub mod meta;
+mod protected;
 pub mod times;
 pub mod timestamp;
 
@@ -25,24 +26,28 @@ use crate::{
     db::{GroupId, Value},
     format::limits::{with_stack_for_groups, LimitError, Limits},
     format::xml_db::{
-        custom_serde::cs_opt_time, entry::UnprotectError, group::Group, ids::FreeIds, meta::Meta,
-        timestamp::Timestamp,
+        custom_serde::cs_opt_time, group::Group, ids::FreeIds, meta::AttachmentError, meta::Meta,
+        protected::UnprotectError, timestamp::Timestamp,
     },
 };
 #[cfg(feature = "save_kdbx4")]
 use crate::{crypt::CryptographyError, db::DatabaseSaveError};
 
 pub fn parse_xml(
-    data: &[u8],
+    xml: Vec<u8>,
     header_attachments: Vec<Value<Vec<u8>>>,
     inner_decryptor: &mut dyn Cipher,
     limits: &Limits,
 ) -> Result<crate::db::Database, ParseXmlError> {
-    limits.check_xml(data)?;
+    limits.check_xml(&xml)?;
+    // Nothing after this line has the cipher.
+    let plain = protected::unprotect(&xml, inner_decryptor)?;
+    drop(xml);
+    let mut left = limits.bytes.saturating_sub(plain.len());
     with_stack_for_groups(|| {
-        let kdbx: KeePassFile = quick_xml::de::from_reader(data)?;
-        let mut left = limits.bytes.saturating_sub(data.len());
-        Ok(kdbx.xml_to_db(inner_decryptor, header_attachments, &mut left)?)
+        let kdbx: KeePassFile = quick_xml::de::from_reader(plain.as_slice())?;
+        drop(plain);
+        kdbx.xml_to_db(header_attachments, &mut left)
     })?
 }
 
@@ -51,8 +56,11 @@ pub enum ParseXmlError {
     #[error("Error parsing XML inside KDBX: {0}")]
     Xml(#[from] quick_xml::DeError),
 
-    #[error("Error unprotecting entry: {0}")]
+    #[error("Error reading a protected value: {0}")]
     Unprotect(#[from] UnprotectError),
+
+    #[error("Error reading an attachment: {0}")]
+    Attachment(#[from] AttachmentError),
 
     #[error(transparent)]
     Limit(#[from] LimitError),
@@ -98,10 +106,9 @@ impl KeePassFile {
     /// unpack to `left` bytes, all of them together.
     fn xml_to_db(
         mut self,
-        inner_decryptor: &mut dyn Cipher,
         header_attachments: Vec<Value<Vec<u8>>>,
         left: &mut usize,
-    ) -> Result<crate::db::Database, UnprotectError> {
+    ) -> Result<crate::db::Database, ParseXmlError> {
         let mut db = crate::db::Database::new_with_root_id(GroupId::from_uuid(self.root.group.uuid.0));
 
         let mut attachments = HashMap::new();
@@ -120,7 +127,7 @@ impl KeePassFile {
             for binary in binaries.binaries {
                 // The number the entries refer to it by.
                 let id = crate::db::AttachmentId::new(binary.id);
-                let data = binary.xml_to_db(inner_decryptor, left)?;
+                let data = binary.xml_to_db(left)?;
 
                 attachments.insert(id, crate::db::Attachment { id, data });
             }
@@ -155,13 +162,9 @@ impl KeePassFile {
             })
             .unwrap_or_default();
 
-        self.root.group.xml_to_db_handle(
-            db.root_mut(),
-            &attachments,
-            &custom_icons,
-            &mut Ids::default(),
-            inner_decryptor,
-        )?;
+        self.root
+            .group
+            .xml_to_db_handle(db.root_mut(), &attachments, &custom_icons, &mut Ids::default())?;
 
         db.attachments = attachments;
         db.custom_icons = custom_icons;
@@ -331,7 +334,7 @@ mod tests {
             entry("BAECAwQFBgcICQoLDA0ODw==", 4),
         );
         let mut cipher = crate::crypt::ciphers::PlainCipher::new(&[]).unwrap();
-        let db = parse_xml(xml.as_bytes(), Vec::new(), &mut cipher, &Limits::for_size(0)).unwrap();
+        let db = parse_xml(xml.into(), Vec::new(), &mut cipher, &Limits::for_size(0)).unwrap();
         let mut held: Vec<_> = db
             .iter_all_entries()
             .map(|entry| entry.attachment_by_name("scan.pdf").unwrap().data.get().clone())

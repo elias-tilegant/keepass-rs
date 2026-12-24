@@ -191,7 +191,7 @@ pub(crate) fn parse_kdbx3(data: &[u8], db_key: &DatabaseKey) -> Result<Database,
     let (config, mut inner_decryptor, xml, limits) = decrypt_kdbx3(data, db_key)?;
 
     // Parse XML data blocks
-    let mut db = crate::format::xml_db::parse_xml(&xml, Vec::new(), &mut *inner_decryptor, &limits)
+    let mut db = crate::format::xml_db::parse_xml(xml, Vec::new(), &mut *inner_decryptor, &limits)
         .map_err(|e| DatabaseOpenError::Format(DatabaseFormatError::Kdbx3(Kdbx3OpenError::Xml(e))))?;
 
     db.config = config;
