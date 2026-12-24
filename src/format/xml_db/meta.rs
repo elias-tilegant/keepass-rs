@@ -234,14 +234,16 @@ pub enum AttachmentError {
 }
 
 impl Binary {
-    /// The contents, which may unpack to `left` bytes. They are decrypted already.
+    /// The contents, which may unpack to `left` bytes more than they have. They are decrypted
+    /// already, and were counted when the document was unpacked.
     pub(crate) fn xml_to_db(self, left: &mut usize) -> Result<crate::db::Value<Vec<u8>>, AttachmentError> {
         let protected = self.protected.unwrap_or(false);
         let mut data = base64_engine::STANDARD.decode(self.value)?;
 
         if self.compressed.unwrap_or(false) {
-            let (unpacked, still_left) = Unpacked::new(&GZipCompression, &data, *left).rest()?;
-            *left = still_left;
+            let limit = left.saturating_add(data.len());
+            let (unpacked, still_left) = Unpacked::new(&GZipCompression, &data, limit).rest()?;
+            *left = still_left.min(*left);
             data = unpacked;
         }
 
@@ -538,6 +540,40 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
+
+    /// The packed attachment was counted with the document it stands in.
+    #[test]
+    fn an_attachment_counts_once() {
+        use std::io::Write;
+
+        let unpack = |contents: &[u8], mut left: usize| {
+            let mut packed = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            packed.write_all(contents).unwrap();
+            let packed = packed.finish().unwrap();
+            let binary = Binary {
+                value: base64_engine::STANDARD.encode(&packed),
+                id: 0,
+                compressed: Some(true),
+                protected: None,
+            };
+            let more = contents.len().saturating_sub(packed.len());
+            let unpacked = binary.xml_to_db(&mut left);
+            (unpacked.map(|value| value.get().len()).ok(), left, more)
+        };
+
+        // A picture does not pack.
+        let picture: Vec<u8> = (0..1000_u32)
+            .flat_map(|number| crate::crypt::calculate_sha256(&[&number.to_le_bytes()]).to_vec())
+            .collect();
+        assert_eq!(unpack(&picture, 0), (Some(32_000), 0, 0));
+        assert_eq!(unpack(&picture, 7), (Some(32_000), 7, 0));
+
+        let text = vec![b'a'; 32_000];
+        let (_, _, more) = unpack(&text, 0);
+        assert!(more > 31_000);
+        assert_eq!(unpack(&text, more + 7), (Some(32_000), 7, more));
+        assert_eq!(unpack(&text, more - 1).0, None);
+    }
 
     #[test]
     fn test_serialize_custom_data() {
