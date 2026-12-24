@@ -1,8 +1,8 @@
 //! How much a file may ask for.
 //!
 //! A few bytes can unpack to gigabytes, and a few letters of XML become a whole entry in memory. So
-//! what a file unpacks to is measured before anything is made of it, against the size of the file
-//! itself. The same is measured before a file is written: what is saved can be opened again.
+//! what is in a file is measured before anything is made of it. No real vault gets near the limits.
+//! The same is measured before a file is written: what is saved can be opened again.
 
 use quick_xml::{events::Event, Reader};
 use thiserror::Error;
@@ -15,14 +15,26 @@ pub const MAX_GROUP_DEPTH: usize = 126;
 /// in an entry, but some have had earlier versions in those too.
 const MAX_ENTRY_DEPTH: usize = 20;
 
-/// Why a file is refused although everything in it can be read.
+/// How much larger than the file may be what it unpacks to. An attachment of 250 MB fits, also as
+/// the third more that it is in the XML of a KDBX 3 file.
+const MOST_UNPACKED: usize = 512 * 1024 * 1024;
+
+/// How much memory may be needed for what the XML and the attachments become, by [size_of].
+const MOST_MEMORY: usize = 768 * 1024 * 1024;
+
+/// Why a database is not opened or saved although nothing is wrong with it.
 #[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
 pub enum LimitError {
     #[error("Groups or entries stand in each other deeper than a vault can have them")]
     TooDeep,
 
-    #[error("The file unpacks to far more than a file of its size can hold")]
+    #[error("There is more in the vault than can be opened")]
     TooLarge,
+}
+
+/// How many bytes a file of this size may unpack to.
+pub(crate) fn most_unpacked(size: usize) -> usize {
+    size.saturating_add(MOST_UNPACKED)
 }
 
 /// Run what goes down into the groups, one call in the other, where the stack is large enough for
@@ -46,94 +58,95 @@ pub(crate) fn with_stack_for_groups<T>(work: impl FnOnce() -> T) -> std::io::Res
     Ok(work())
 }
 
-/// What a file of a certain size may hold.
+/// How much memory an element takes when it was read, roughly.
 ///
-/// Nothing real gets near these numbers. Every id is 16 bytes that no compression makes smaller, so
-/// a file cannot hold more entries and groups than a sixteenth of its size, but for copies.
-#[derive(Clone, Copy)]
-pub(crate) struct Limits {
-    /// Bytes after unpacking.
-    pub(crate) bytes: usize,
-    /// Entries, their earlier versions, groups, icons and attachments.
-    pub(crate) objects: usize,
-    /// Elements of the XML of any kind.
-    elements: usize,
+/// Only elements a document can have any number of count. There are not more of them after saving
+/// than there were when the database was opened, so one that opened can be saved.
+fn size_of(element: &[u8], in_history: bool) -> usize {
+    match element {
+        // An earlier version has the fields only. An entry is also put where it can be found.
+        b"Entry" if in_history => 1024,
+        b"Entry" | b"Group" => 4096,
+        b"String" | b"Binary" | b"Item" | b"Association" | b"DeletedObject" | b"Icon" => 256,
+        _ => 0,
+    }
 }
 
-impl Limits {
-    /// The limits for this many bytes, counted before they are unpacked.
-    pub(crate) fn for_size(size: usize) -> Self {
-        // Text packs to a tenth, seldom to less. What is unpacked is there several times while a
-        // file is read, and once more for each copy of the database.
-        let more = size.saturating_mul(15).saturating_add(64 * 1024 * 1024);
-        Limits {
-            bytes: size.saturating_add(more.min(1024 * 1024 * 1024)),
-            objects: (size / 16).saturating_add(50_000),
-            elements: size.saturating_add(2_000_000),
-        }
-    }
+const SIZE_OF_ATTACHMENT: usize = 256;
+const SIZE_OF_TAG: usize = 32;
 
-    /// Go through the XML once without making anything of it.
-    ///
-    /// XML that is damaged passes: the code that reads it afterwards says what is wrong with it and
-    /// comes no further than this.
-    pub(crate) fn check_xml(&self, xml: &[u8]) -> Result<(), LimitError> {
-        let mut reader = Reader::from_reader(xml);
-        // How many elements are open where the reader is.
-        let (mut open, mut open_groups, mut open_entries) = (0_usize, 0_usize, 0_usize);
-        let (mut objects, mut elements) = (0, 0);
-        let mut in_tags = false;
-        let is_object = |name: &[u8]| matches!(name, b"Group" | b"Entry" | b"Icon" | b"Binary");
-        loop {
-            match reader.read_event() {
-                Ok(Event::Start(element)) => {
-                    let name = element.name();
-                    open += 1;
-                    match name.as_ref() {
-                        b"Group" => open_groups += 1,
-                        b"Entry" => open_entries += 1,
-                        _ => {}
-                    }
-                    elements += 1;
-                    objects += usize::from(is_object(name.as_ref()));
-                    in_tags = name.as_ref() == b"Tags";
+/// Every tag becomes a text of its own.
+fn size_of_tags(text: &[u8]) -> usize {
+    let commas = text.iter().filter(|byte| **byte == b',').count();
+    commas.saturating_mul(SIZE_OF_TAG)
+}
+
+/// Whether there may be this many attachments.
+pub(crate) fn check_attachments(count: usize) -> Result<(), LimitError> {
+    if count > MOST_MEMORY / SIZE_OF_ATTACHMENT {
+        return Err(LimitError::TooLarge);
+    }
+    Ok(())
+}
+
+/// Go through the XML once without making anything of it. The file has this many attachments
+/// besides.
+///
+/// XML that is damaged passes: the code that reads it afterwards says what is wrong with it and
+/// comes no further than this.
+pub(crate) fn check_xml(xml: &[u8], attachments: usize) -> Result<(), LimitError> {
+    let mut reader = Reader::from_reader(xml);
+    // How many elements are open where the reader is.
+    let (mut open, mut open_groups, mut open_entries) = (0_usize, 0_usize, 0_usize);
+    let mut memory = attachments.saturating_mul(SIZE_OF_ATTACHMENT);
+    let mut in_tags = false;
+    // Names count without their prefix, as for the code that reads them.
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(element)) => {
+                let name = element.local_name();
+                open += 1;
+                memory = memory.saturating_add(size_of(name.as_ref(), open_entries > 0));
+                match name.as_ref() {
+                    b"Group" => open_groups += 1,
+                    b"Entry" => open_entries += 1,
+                    _ => {}
                 }
-                Ok(Event::Empty(element)) => {
-                    elements += 1;
-                    objects += usize::from(is_object(element.name().as_ref()));
-                }
-                Ok(Event::End(element)) => {
-                    open = open.saturating_sub(1);
-                    match element.name().as_ref() {
-                        b"Group" => open_groups = open_groups.saturating_sub(1),
-                        b"Entry" => open_entries = open_entries.saturating_sub(1),
-                        _ => {}
-                    }
-                    in_tags = false;
-                    // What comes after the document is not read. It can be the padding of a cipher.
-                    if open == 0 {
-                        return Ok(());
-                    }
-                }
-                // Every tag becomes a text of its own.
-                Ok(Event::Text(text)) if in_tags => {
-                    elements += text.iter().filter(|byte| **byte == b',').count();
-                }
-                Ok(Event::CData(text)) if in_tags => {
-                    elements += text.iter().filter(|byte| **byte == b',').count();
-                }
-                Ok(Event::GeneralRef(_)) if in_tags => elements += 1,
-                Ok(Event::Eof) | Err(_) => return Ok(()),
-                Ok(_) => {}
+                in_tags = name.as_ref() == b"Tags";
             }
-            // The first group is not counted. An entry has its earlier versions in it, and what
-            // those have in them is not read.
-            if open_groups > 1 + MAX_GROUP_DEPTH || open_entries > MAX_ENTRY_DEPTH {
-                return Err(LimitError::TooDeep);
+            Ok(Event::Empty(element)) => {
+                memory = memory.saturating_add(size_of(element.local_name().as_ref(), open_entries > 0));
             }
-            if objects > self.objects || elements > self.elements {
-                return Err(LimitError::TooLarge);
+            Ok(Event::End(element)) => {
+                open = open.saturating_sub(1);
+                match element.local_name().as_ref() {
+                    b"Group" => open_groups = open_groups.saturating_sub(1),
+                    b"Entry" => open_entries = open_entries.saturating_sub(1),
+                    _ => {}
+                }
+                in_tags = false;
+                // What comes after the document is not read. It can be the padding of a cipher.
+                if open == 0 {
+                    return Ok(());
+                }
             }
+            Ok(Event::Text(text)) if in_tags => {
+                memory = memory.saturating_add(size_of_tags(&text));
+            }
+            Ok(Event::CData(text)) if in_tags => {
+                memory = memory.saturating_add(size_of_tags(&text));
+            }
+            Ok(Event::GeneralRef(_)) if in_tags => memory = memory.saturating_add(SIZE_OF_TAG),
+            Ok(Event::Eof) | Err(_) => return Ok(()),
+            Ok(_) => {}
+        }
+        // The first group is not counted. An entry has its earlier versions in it, and what
+        // those have in them is not read.
+        if open_groups > 1 + MAX_GROUP_DEPTH || open_entries > MAX_ENTRY_DEPTH {
+            return Err(LimitError::TooDeep);
+        }
+        if memory > MOST_MEMORY {
+            return Err(LimitError::TooLarge);
         }
     }
 }

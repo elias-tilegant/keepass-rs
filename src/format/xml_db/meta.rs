@@ -6,7 +6,7 @@ use thiserror::Error;
 use base64::{engine::general_purpose as base64_engine, Engine as _};
 
 use crate::{
-    compression::Compression,
+    compression::{GZipCompression, UnpackError, Unpacked},
     db::Color,
     format::xml_db::{
         custom_serde::{cs_base64, cs_opt_bool, cs_opt_fromstr, cs_opt_string, cs_opt_time},
@@ -230,7 +230,7 @@ pub enum AttachmentError {
     Base64(#[from] base64::DecodeError),
 
     #[error(transparent)]
-    Io(#[from] std::io::Error),
+    Unpack(#[from] UnpackError),
 }
 
 impl Binary {
@@ -240,8 +240,9 @@ impl Binary {
         let mut data = base64_engine::STANDARD.decode(self.value)?;
 
         if self.compressed.unwrap_or(false) {
-            data = crate::compression::GZipCompression.decompress(&data, *left)?;
-            *left -= data.len();
+            let (unpacked, still_left) = Unpacked::new(&GZipCompression, &data, *left).rest()?;
+            *left = still_left;
+            data = unpacked;
         }
 
         let data = if protected {

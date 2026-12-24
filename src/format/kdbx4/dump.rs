@@ -1,8 +1,9 @@
-use std::io::Write;
+use std::{convert::TryFrom, io::Write};
 
 use byteorder::{LittleEndian, WriteBytesExt};
 
 use crate::{
+    compression::Compression,
     crypt,
     db::{Database, DatabaseSaveError, Value},
     format::{
@@ -14,7 +15,7 @@ use crate::{
             INNER_HEADER_BINARY_ATTACHMENTS, INNER_HEADER_END, INNER_HEADER_RANDOM_STREAM_ID,
             INNER_HEADER_RANDOM_STREAM_KEY,
         },
-        limits::{LimitError, Limits},
+        limits::{check_xml, most_unpacked, LimitError},
         variant_dictionary::VariantDictionary,
         DatabaseVersion,
     },
@@ -101,26 +102,23 @@ pub fn dump_kdbx4(
 
     payload.extend(&xml);
 
-    let payload_compressed = db
-        .config
-        .compression_config
-        .get_compression()
-        .compress(&payload)?;
+    // Before anything is written, so that an error leaves nothing behind. The limit is a number of
+    // its own and not measured by the size of the file, so nothing that is removed can make the
+    // rest too much.
+    check_xml(&xml, attachments.len())?;
+    drop(xml);
+
+    let compression = db.config.compression_config.get_compression();
+    let payload_compressed = compress(&*compression, &payload, most_unpacked)?;
+    drop(payload);
 
     let payload_encrypted = db
         .config
         .outer_cipher_config
         .get_cipher(&master_key, &outer_iv)?
         .encrypt(&payload_compressed)?;
+    drop(payload_compressed);
 
-    // What is saved has to open again, so it is measured as it will be then.
-    let limits = Limits::for_size(payload_compressed.len());
-    if payload.len() > limits.bytes || attachments.len() > limits.objects {
-        return Err(LimitError::TooLarge.into());
-    }
-    limits.check_xml(&xml)?;
-
-    // Only now, so that an error leaves nothing behind.
     writer.write_all(&header_data)?;
     writer.write_all(&header_sha256)?;
     writer.write_all(&header_hmac)?;
@@ -129,6 +127,20 @@ pub fn dump_kdbx4(
     writer.write_all(&payload_hmac)?;
 
     Ok(())
+}
+
+/// Compress what is saved, unless nobody would open the file then because it unpacks to so much more
+/// than it has. Without compressing it is as large as what is in it.
+fn compress(
+    compression: &dyn Compression,
+    payload: &[u8],
+    most_unpacked: impl Fn(usize) -> usize,
+) -> std::io::Result<Vec<u8>> {
+    let compressed = compression.compress(payload)?;
+    if payload.len() > most_unpacked(compressed.len()) {
+        return compression.store(payload);
+    }
+    Ok(compressed)
 }
 
 impl KDBX4OuterHeader {
@@ -181,8 +193,9 @@ impl KDBX4InnerHeader {
         writer.write_with_len(&self.inner_random_stream_key)?;
 
         for attachment in header_attachments {
+            let length = u32::try_from(attachment.len() + 1).map_err(|_| LimitError::TooLarge)?;
             writer.write_u8(INNER_HEADER_BINARY_ATTACHMENTS)?;
-            writer.write_u32::<LittleEndian>((attachment.len() + 1) as u32)?;
+            writer.write_u32::<LittleEndian>(length)?;
             writer.write_u8(if attachment.is_protected() { 0x01 } else { 0x00 })?;
             writer.write_all(attachment.get())?;
         }
@@ -191,5 +204,26 @@ impl KDBX4InnerHeader {
         writer.write_with_len(&[])?;
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compression::{GZipCompression, Unpacked};
+
+    #[test]
+    fn nothing_is_compressed_further_than_it_can_be_opened() {
+        let payload = vec![7; 100_000];
+        let most_unpacked = |size: usize| size + 50_000;
+        for payload in [&payload[..], &payload[..50_000], &[]] {
+            let compressed = compress(&GZipCompression, payload, most_unpacked).unwrap();
+            let limit = most_unpacked(compressed.len());
+            let (unpacked, _) = Unpacked::new(&GZipCompression, &compressed, limit)
+                .rest()
+                .unwrap();
+            assert!(unpacked == payload);
+            assert_eq!(compressed.len() < 1000, payload.len() <= 50_000);
+        }
     }
 }

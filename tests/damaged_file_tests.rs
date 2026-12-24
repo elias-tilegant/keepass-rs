@@ -362,7 +362,7 @@ mod structure {
 /// A small file must not take gigabytes or run for minutes, nor go so deep that the stack ends.
 mod limits {
     use super::*;
-    use keepass::db::MAX_GROUP_DEPTH;
+    use keepass::db::{LimitError, MAX_GROUP_DEPTH};
 
     /// Groups that stand in each other, so many levels below the root.
     fn nested_groups(levels: usize) -> String {
@@ -415,6 +415,27 @@ mod limits {
         assert!(kdb(60_000).is_err());
     }
 
+    /// A name can have a prefix, and what reads the groups does not mind.
+    #[test]
+    fn groups_and_entries_with_a_prefix() {
+        let levels = 100_000;
+        let id = id(1);
+        let group = |prefix: &str| {
+            let open = format!("<{prefix}Group><UUID>{id}</UUID><Name/>");
+            document(&(open.repeat(levels) + &format!("</{prefix}Group>").repeat(levels)))
+        };
+        let version = |prefix: &str| {
+            let open = format!("<{prefix}Entry><UUID>{id}</UUID><History>");
+            document(&(open.repeat(levels) + &format!("</History></{prefix}Entry>").repeat(levels)))
+        };
+        for xml in [group("a:"), version("a:"), group(""), version("")] {
+            assert!(matches!(
+                open(&xml),
+                Err(DatabaseOpenError::Limit(LimitError::TooDeep))
+            ));
+        }
+    }
+
     #[test]
     fn earlier_versions_in_earlier_versions() {
         let levels = 100_000;
@@ -426,9 +447,10 @@ mod limits {
     /// Nothing is made of an element nobody knows, so it may go as deep as it likes.
     #[test]
     fn unknown_elements_in_unknown_elements() {
-        let levels = 100_000;
+        let levels = 500_000;
         let unknown = "<Unknown>".repeat(levels) + &"</Unknown>".repeat(levels);
-        let db = open(document_with(&unknown, &entry(1, "Mail", &unknown))).expect("opens");
+        let in_a_field = format!("<String><Key>Key</Key>{unknown}<Value/></String>");
+        let db = open(document_with(&unknown, &entry(1, "Mail", &in_a_field))).expect("opens");
         assert_eq!(titles(db.iter_all_entries()), ["Mail"]);
         assert!(open("<Unknown>".repeat(levels)).is_err());
     }
@@ -443,13 +465,36 @@ mod limits {
         [start.to_vec(), packed.repeat(mebibytes)].concat()
     }
 
+    fn is_too_large(result: Result<Database, DatabaseOpenError>) -> bool {
+        matches!(result, Err(DatabaseOpenError::Limit(LimitError::TooLarge)))
+    }
+
     #[test]
     fn a_file_that_unpacks_to_gigabytes() {
         let bomb = packed_zeros(20_000);
         assert!(bomb.len() < 30_000_000);
-        let file = Kdbx4::new("").seal_payload(&bomb);
-        let error = Database::parse(&file, key()).expect_err("an error").to_string();
-        assert!(error.contains("unpacks to far more"), "{}", error);
+        // Zeros are no inner header. As the length of an attachment they go on.
+        assert!(Database::parse(&Kdbx4::new("").seal_payload(&bomb), key()).is_err());
+        assert!(is_too_large(Database::parse(
+            &Kdbx3::new("").seal_packed(&bomb),
+            key()
+        )));
+
+        let start = [
+            &[0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff][..],
+            &stored(&[3, 0xff, 0xff, 0xff, 0x7f, 0]),
+            &bomb[10..],
+        ];
+        assert!(is_too_large(Database::parse(
+            &Kdbx4::new("").seal_payload(&start.concat()),
+            key()
+        )));
+    }
+
+    /// A block of a gzip file that holds these bytes as they are.
+    fn stored(bytes: &[u8]) -> Vec<u8> {
+        let length = bytes.len() as u16;
+        [&[0][..], &length.to_le_bytes(), &(!length).to_le_bytes(), bytes].concat()
     }
 
     /// Attachments in a KDBX 3 file are packed once more, each for itself.
@@ -463,56 +508,142 @@ mod limits {
             .map(|id| format!("<Binary ID=\"{id}\" {binary}"))
             .collect();
         let xml = document_with(&format!("<Binaries>{binaries}</Binaries>"), "");
-        let error = Database::parse(&Kdbx3::new(xml).seal(), key())
-            .expect_err("an error")
-            .to_string();
-        assert!(error.contains("unpacks to far more"), "{}", error);
+        assert!(is_too_large(Database::parse(&Kdbx3::new(&xml).seal(), key())));
+
+        // Those in front of the XML count as well.
+        let attachment = vec![0; 300 << 20];
+        let xml = document_with(
+            &format!(
+                "<Binaries>{}</Binaries>",
+                format!("<Binary ID=\"1\" {binary}").repeat(8)
+            ),
+            "",
+        );
+        assert!(Database::parse(&Kdbx4::new(&xml).seal(), key()).is_ok());
+        let file = Kdbx4::new(&xml).with_binaries(vec![attachment.as_slice()]).seal();
+        assert!(is_too_large(Database::parse(&file, key())));
     }
 
     #[test]
-    fn more_elements_than_a_file_of_this_size_can_need() {
+    fn more_than_there_is_memory_for() {
         let uuid = format!("<UUID>{}</UUID>", id(1));
         for children in [
             format!("<Entry>{uuid}</Entry>").repeat(200_000),
+            format!("<a:Entry>{uuid}</a:Entry>").repeat(200_000),
             format!("<Group>{uuid}<Name/></Group>").repeat(200_000),
             format!(
                 "<Entry>{uuid}<History>{}</History></Entry>",
-                format!("<Entry>{uuid}</Entry>").repeat(200_000)
+                format!("<Entry>{uuid}</Entry>").repeat(800_000)
             ),
-            format!("<Entry>{uuid}<Tags>{}</Tags></Entry>", ",".repeat(3_000_000)),
-            format!("<Entry>{uuid}<Tags>{}</Tags></Entry>", "&#44;".repeat(3_000_000)),
+            format!("<Entry>{uuid}<Tags>{}</Tags></Entry>", ",".repeat(26_000_000)),
+            format!("<Entry>{uuid}<Tags>{}</Tags></Entry>", "&#44;".repeat(26_000_000)),
             format!(
                 "<Entry>{uuid}{}</Entry>",
-                "<String><Key/><Value/></String>".repeat(800_000)
+                "<String><Key/><Value/></String>".repeat(3_200_000)
             ),
         ] {
-            let error = open(document(&children)).expect_err("an error").to_string();
-            assert!(error.contains("unpacks to far more"), "{}", error);
+            let what: String = children.chars().take(80).collect();
+            assert!(is_too_large(open(document(&children))), "{}", what);
         }
 
-        let binaries = std::iter::repeat_n(&b""[..], 300_000);
+        let binaries = std::iter::repeat_n(&b""[..], 3_200_000);
         let file = Kdbx4::new(document("")).with_binaries(binaries).seal();
-        assert!(Database::parse(&file, key()).is_err());
+        assert!(is_too_large(Database::parse(&file, key())));
     }
 
-    /// Many of them are fine as long as the file is as large as that takes.
+    /// What real vaults have, however well it packs.
+    #[test]
+    fn a_large_vault_opens() {
+        // A log or a table of 250 MB, in both formats.
+        let line = b"2026-12-24 10:00:00 INFO  request finished in 12 ms, status 200, nothing to do\n";
+        let attachment = line.repeat(250_000_000 / line.len());
+        let with_file = entry(1, "Server", "<Binary><Key>log</Key><Value Ref=\"0\"/></Binary>");
+        let binaries = format!(
+            "<Binaries><Binary ID=\"0\">{}</Binary></Binaries>",
+            base64(&attachment)
+        );
+        for file in [
+            Kdbx4::new(document(&with_file))
+                .with_binaries(vec![attachment.as_slice()])
+                .seal(),
+            Kdbx3::new(document_with(&binaries, &with_file)).seal(),
+        ] {
+            assert!(file.len() < 5_000_000, "{}", file.len());
+            let db = Database::parse(&file, key()).expect("opens");
+            let entry = db.iter_all_entries().next().unwrap();
+            assert!(entry.attachment_by_name("log").unwrap().data.get() == &attachment);
+        }
+
+        // 500 entries with ten earlier versions, and ten files or long notes in each of them.
+        let files: String = (0..10)
+            .map(|file| format!("<Binary><Key>file {file}</Key><Value Ref=\"{file}\"/></Binary>"))
+            .collect();
+        let notes = "Certificate, first line of many. ".repeat(500);
+        let notes = format!("<String><Key>Notes</Key><Value>{notes}</Value></String>");
+        for more in [files, notes] {
+            let entries: String = (0..500)
+                .map(|number| {
+                    let version = entry(number, "Server", &more);
+                    let history = format!("{more}<History>{}</History>", version.repeat(10));
+                    entry(number, "Server", &history)
+                })
+                .collect();
+            let file = Kdbx4::new(document(&entries))
+                .with_binaries((0..10).map(|_| &b"file"[..]))
+                .seal();
+            assert!(file.len() < 1_500_000, "{}", file.len());
+            let db = Database::parse(&file, key()).expect("opens");
+            assert_eq!(db.num_entries(), 500);
+        }
+    }
+
+    /// Many of them are fine, whether or not something packs their ids.
     #[test]
     fn many_entries_with_ids_of_their_own() {
-        let entries: String = (0..110_000_u128)
-            // Ids look random, so nothing packs them.
-            .map(|number| {
-                let id = number.wrapping_mul(0x9e37_79b9_7f4a_7c15_f39c_c060_5ced_c835);
-                format!("<Entry><UUID>{}</UUID></Entry>", base64(id.to_be_bytes()))
-            })
+        let entries: String = (0..110_000)
+            .map(|number| format!("<Entry><UUID>{}</UUID></Entry>", id(number)))
             .collect();
         assert_eq!(open(document(&entries)).expect("opens").num_entries(), 110_000);
+    }
+
+    /// Without what does not pack, the rest is as much as before, but its file is smaller.
+    #[cfg(feature = "save_kdbx4")]
+    #[test]
+    fn a_vault_saves_after_something_was_removed() {
+        let mut noise = 1_u64;
+        let photo: Vec<u8> = std::iter::repeat_with(|| {
+            noise ^= noise << 13;
+            noise ^= noise >> 7;
+            noise ^= noise << 17;
+            noise as u8
+        })
+        .take(3_000_000)
+        .collect();
+        let children = entry(1, "Photo", "<Binary><Key>photo</Key><Value Ref=\"0\"/></Binary>")
+            + &entry(2, "Log", "<Binary><Key>log</Key><Value Ref=\"1\"/></Binary>");
+        let log = vec![b' '; 80_000_000];
+        let file = Kdbx4::new(document(&children))
+            .with_binaries(vec![photo.as_slice(), &log])
+            .seal();
+        let mut db = Database::parse(&file, key()).expect("opens");
+        let photo = db
+            .iter_all_entries()
+            .find(|entry| entry.get(fields::TITLE) == Some("Photo"));
+        let photo = photo.unwrap().id();
+        db.entry_mut(photo).unwrap().remove();
+
+        let mut saved = Vec::new();
+        db.save(&mut saved, key()).expect("saves");
+        assert!(saved.len() * 10 < file.len());
+        let db = Database::parse(&saved, key()).expect("opens again");
+        assert_eq!(titles(db.iter_all_entries()), ["Log"]);
     }
 
     /// What would not open again is not saved, and nothing is written.
     #[cfg(feature = "save_kdbx4")]
     #[test]
     fn what_is_saved_opens_again() {
-        use keepass::db::{DatabaseSaveError, LimitError};
+        use keepass::db::DatabaseSaveError;
 
         let save = |db: &Database| {
             let mut file = Vec::new();
@@ -539,7 +670,7 @@ mod limits {
         ));
 
         let mut db = Database::new();
-        db.root_mut().add_entry().tags = vec![String::new(); 3_000_000];
+        db.root_mut().add_entry().tags = vec![String::new(); 26_000_000];
         assert!(matches!(
             save(&db),
             Err(DatabaseSaveError::Limit(LimitError::TooLarge))

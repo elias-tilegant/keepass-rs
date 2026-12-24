@@ -7,6 +7,7 @@ use crate::{
         kdb::parse_kdb,
         kdbx3::{decrypt_kdbx3, parse_kdbx3},
         kdbx4::{decrypt_kdbx4, parse_kdbx4},
+        limits::LimitError,
         DatabaseVersionParseError,
     },
     DatabaseKey,
@@ -79,8 +80,13 @@ pub enum DatabaseOpenError {
     #[error(transparent)]
     Cryptography(#[from] crate::crypt::CryptographyError),
 
+    /// Something in the file is not as it has to be: it is damaged.
     #[error(transparent)]
     Format(#[from] DatabaseFormatError),
+
+    /// The file holds more than can be opened. Nothing is wrong with it otherwise.
+    #[error(transparent)]
+    Limit(#[from] LimitError),
 }
 
 #[derive(Debug, Error)]

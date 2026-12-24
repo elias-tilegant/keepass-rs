@@ -22,9 +22,10 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use crate::{
+    compression::UnpackError,
     crypt::ciphers::Cipher,
     db::{GroupId, Value},
-    format::limits::{with_stack_for_groups, LimitError, Limits},
+    format::limits::{check_xml, with_stack_for_groups, LimitError},
     format::xml_db::{
         custom_serde::cs_opt_time, group::Group, ids::FreeIds, meta::AttachmentError, meta::Meta,
         protected::UnprotectError, timestamp::Timestamp,
@@ -33,17 +34,18 @@ use crate::{
 #[cfg(feature = "save_kdbx4")]
 use crate::{crypt::CryptographyError, db::DatabaseSaveError};
 
+/// Make a database of XML and the attachments that came with it. Those in the XML may unpack to
+/// `left` bytes, all of them together.
 pub fn parse_xml(
     xml: Vec<u8>,
     header_attachments: Vec<Value<Vec<u8>>>,
     inner_decryptor: &mut dyn Cipher,
-    limits: &Limits,
+    mut left: usize,
 ) -> Result<crate::db::Database, ParseXmlError> {
-    limits.check_xml(&xml)?;
+    check_xml(&xml, header_attachments.len())?;
     // Nothing after this line has the cipher.
     let plain = protected::unprotect(&xml, inner_decryptor)?;
     drop(xml);
-    let mut left = limits.bytes.saturating_sub(plain.len());
     with_stack_for_groups(|| {
         let kdbx: KeePassFile = quick_xml::de::from_reader(plain.as_slice())?;
         drop(plain);
@@ -67,6 +69,17 @@ pub enum ParseXmlError {
 
     #[error(transparent)]
     Io(#[from] std::io::Error),
+}
+
+impl ParseXmlError {
+    /// The limit, if it is only that there is too much of it.
+    pub(crate) fn limit(&self) -> Option<LimitError> {
+        match self {
+            ParseXmlError::Limit(limit)
+            | ParseXmlError::Attachment(AttachmentError::Unpack(UnpackError::Limit(limit))) => Some(*limit),
+            _ => None,
+        }
+    }
 }
 
 /// Where the contents of each attachment stand in the file that is being written.
@@ -334,7 +347,7 @@ mod tests {
             entry("BAECAwQFBgcICQoLDA0ODw==", 4),
         );
         let mut cipher = crate::crypt::ciphers::PlainCipher::new(&[]).unwrap();
-        let db = parse_xml(xml.into(), Vec::new(), &mut cipher, &Limits::for_size(0)).unwrap();
+        let db = parse_xml(xml.into(), Vec::new(), &mut cipher, 0).unwrap();
         let mut held: Vec<_> = db
             .iter_all_entries()
             .map(|entry| entry.attachment_by_name("scan.pdf").unwrap().data.get().clone())

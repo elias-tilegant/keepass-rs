@@ -1,10 +1,11 @@
 use crate::{
+    compression::{UnpackError, Unpacked},
     config::{CompressionConfig, DatabaseConfig, InnerCipherConfig, KdfConfig, OuterCipherConfig},
     crypt::{calculate_sha256, ciphers::Cipher},
     db::{Database, DatabaseFormatError, DatabaseOpenError},
     format::{
         bytes::{u32_at_start, u64_at_start, Bytes},
-        limits::Limits,
+        limits::{most_unpacked, LimitError},
         DatabaseVersion,
     },
     key::{DatabaseKey, DatabaseKeyError},
@@ -188,26 +189,26 @@ pub enum Kdbx3OuterHeaderError {
 
 /// Open, decrypt and parse a KeePass database from a source and a password
 pub(crate) fn parse_kdbx3(data: &[u8], db_key: &DatabaseKey) -> Result<Database, DatabaseOpenError> {
-    let (config, mut inner_decryptor, xml, limits) = decrypt_kdbx3(data, db_key)?;
+    let (config, mut inner_decryptor, xml, left) = decrypt_kdbx3(data, db_key)?;
 
     // Parse XML data blocks
-    let mut db = crate::format::xml_db::parse_xml(xml, Vec::new(), &mut *inner_decryptor, &limits)
-        .map_err(|e| DatabaseOpenError::Format(DatabaseFormatError::Kdbx3(Kdbx3OpenError::Xml(e))))?;
+    let mut db = crate::format::xml_db::parse_xml(xml, Vec::new(), &mut *inner_decryptor, left)
+        .map_err(Kdbx3OpenError::Xml)?;
 
     db.config = config;
 
     Ok(db)
 }
 
-/// Open and decrypt a KeePass KDBX3 database from a source and a password
+/// Open and decrypt a KeePass KDBX3 database from a source and a password. With the XML comes how
+/// many bytes the attachments in it may unpack to.
 #[allow(clippy::type_complexity)]
 pub(crate) fn decrypt_kdbx3(
     data: &[u8],
     db_key: &DatabaseKey,
-) -> Result<(DatabaseConfig, Box<dyn Cipher>, Vec<u8>, Limits), DatabaseOpenError> {
+) -> Result<(DatabaseConfig, Box<dyn Cipher>, Vec<u8>, usize), DatabaseOpenError> {
     let version = DatabaseVersion::parse(data)?;
-    let header = parse_outer_header(data)
-        .map_err(|e| DatabaseOpenError::Format(DatabaseFormatError::Kdbx3(Kdbx3OpenError::OuterHeader(e))))?;
+    let header = parse_outer_header(data).map_err(Kdbx3OpenError::OuterHeader)?;
 
     let inner_decryptor = header.inner_cipher.get_cipher(&header.protected_stream_key)?;
 
@@ -280,9 +281,7 @@ pub(crate) fn decrypt_kdbx3(
         // Test block hash
         let block_hash_check = calculate_sha256(&[block_buffer_compressed]);
         if block_hash != block_hash_check.as_slice() {
-            return Err(DatabaseOpenError::Format(DatabaseFormatError::Kdbx3(
-                Kdbx3OpenError::BlockHashMismatch(block_index),
-            )));
+            return Err(Kdbx3OpenError::BlockHashMismatch(block_index).into());
         }
 
         // Decompress block_buffer_compressed
@@ -291,10 +290,11 @@ pub(crate) fn decrypt_kdbx3(
         block_index += 1;
     }
 
-    let limits = Limits::for_size(buf.len());
-    let xml = compression.decompress(&buf, limits.bytes)?;
+    let (xml, left) = Unpacked::new(&*compression, &buf, most_unpacked(buf.len()))
+        .rest()
+        .map_err(Kdbx3OpenError::Unpack)?;
 
-    Ok((config, inner_decryptor, xml, limits))
+    Ok((config, inner_decryptor, xml, left))
 }
 
 #[derive(Debug, Error)]
@@ -305,6 +305,28 @@ pub enum Kdbx3OpenError {
     #[error("block hash mismatch at block index {0}")]
     BlockHashMismatch(usize),
 
+    #[error("error unpacking the contents: {0}")]
+    Unpack(#[from] UnpackError),
+
     #[error(transparent)]
     Xml(#[from] crate::format::xml_db::ParseXmlError),
+}
+
+impl Kdbx3OpenError {
+    fn limit(&self) -> Option<LimitError> {
+        match self {
+            Kdbx3OpenError::Unpack(UnpackError::Limit(limit)) => Some(*limit),
+            Kdbx3OpenError::Xml(error) => error.limit(),
+            _ => None,
+        }
+    }
+}
+
+impl From<Kdbx3OpenError> for DatabaseOpenError {
+    fn from(error: Kdbx3OpenError) -> Self {
+        match error.limit() {
+            Some(limit) => DatabaseOpenError::Limit(limit),
+            None => DatabaseOpenError::Format(DatabaseFormatError::Kdbx3(error)),
+        }
+    }
 }

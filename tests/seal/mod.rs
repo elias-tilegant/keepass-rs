@@ -294,8 +294,13 @@ impl Kdbx3 {
     }
 
     pub fn seal(&self) -> Vec<u8> {
+        self.seal_packed(&gzip(&self.xml))
+    }
+
+    /// Seal bytes that take the place of the compressed XML.
+    pub fn seal_packed(&self, compressed: &[u8]) -> Vec<u8> {
         let mut payload = STREAM_START.to_vec();
-        for (index, block) in [gzip(&self.xml), Vec::new()].iter().enumerate() {
+        for (index, &block) in [compressed, &[]].iter().enumerate() {
             payload.extend((index as u32).to_le_bytes());
             payload.extend(if block.is_empty() {
                 vec![0; 32]
