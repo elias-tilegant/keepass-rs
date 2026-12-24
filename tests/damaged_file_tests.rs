@@ -249,6 +249,40 @@ mod headers {
         }
     }
 
+    /// Every byte of the header and of the contents of a KDB file has another value.
+    #[test]
+    fn a_kdb_file_with_another_byte() {
+        let entry = [
+            kdb_field(1, &[1; 16]),
+            kdb_field(2, &1u32.to_le_bytes()),
+            kdb_field(4, b"Mail\0"),
+            kdb_field(9, &[0; 5]),
+            kdb_field(0xd, b"a.txt\0"),
+            kdb_field(0xe, b"contents"),
+            kdb_field(0xffff, &[]),
+        ]
+        .concat();
+        let payload = [kdb_group(1, 0), kdb_group(2, 1), entry].concat();
+        let file = kdb_with_payload(2, 1, &payload);
+        assert!(Database::parse(&file, key()).is_ok());
+
+        for byte in [0, 1, 2, 7, 0x7f, 0xff] {
+            // The header ends with the number of rounds, which would only take long.
+            for at in 0..120 {
+                let mut file = file.clone();
+                file[at] = byte;
+                let _ = Database::parse(&file, key());
+            }
+            for at in 0..payload.len() {
+                let mut payload = payload.clone();
+                payload[at] = byte;
+                let _ = Database::parse(&kdb_with_payload(2, 1, &payload), key());
+                payload.truncate(at);
+                let _ = Database::parse(&kdb_with_payload(2, 1, &payload), key());
+            }
+        }
+    }
+
     #[test]
     fn a_kdb_file_with_too_much_padding() {
         for payload in [&[200][..], &[0; 0], &[255; 17]] {
