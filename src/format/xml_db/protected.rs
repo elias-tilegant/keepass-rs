@@ -65,8 +65,13 @@ enum Parent {
 ///
 /// Those of fields and attachments stay in Base64, because they can be what XML cannot hold. Their
 /// mark tells so to the code that reads them. Anything else with the mark becomes the text it
-/// stands for, as in KeePass.
-pub(super) fn unprotect(xml: &[u8], cipher: &mut dyn Cipher) -> Result<Zeroizing<Vec<u8>>, UnprotectError> {
+/// stands for, as in KeePass. In XML that can be several times as long, and what the document
+/// grows by comes off `left`.
+pub(super) fn unprotect(
+    xml: &[u8],
+    cipher: &mut dyn Cipher,
+    left: &mut usize,
+) -> Result<Zeroizing<Vec<u8>>, UnprotectError> {
     let mut out = Zeroizing::new(Vec::with_capacity(xml.len()));
     let mut reader = Reader::from_reader(xml);
     let mut writer = Writer::new(&mut *out);
@@ -87,8 +92,8 @@ pub(super) fn unprotect(xml: &[u8], cipher: &mut dyn Cipher) -> Result<Zeroizing
                     encoder.write_all(&value)?;
                     encoder.finish()?;
                 } else {
-                    let text = Zeroizing::new(String::from_utf8_lossy(&value).into_owned());
-                    writer.get_mut().write_all(escape(text.as_str()).as_bytes())?;
+                    let read = reader.buffer_position() as usize;
+                    write_text(writer.get_mut(), &value, read.saturating_add(*left))?;
                 }
                 writer.write_event(Event::End(end))?;
                 continue;
@@ -116,7 +121,35 @@ pub(super) fn unprotect(xml: &[u8], cipher: &mut dyn Cipher) -> Result<Zeroizing
             break;
         }
     }
+    let grown = out.len().saturating_sub(xml.len());
+    *left = left.checked_sub(grown).ok_or(LimitError::TooLarge)?;
     Ok(out)
+}
+
+/// Write these bytes as text of an element, as long as there are not more than `most` in `out`.
+/// They are never there a second time as a whole.
+fn write_text(out: &mut Vec<u8>, bytes: &[u8], most: usize) -> Result<(), LimitError> {
+    const CHARACTERS_AT_ONCE: usize = 1024;
+    for chunk in bytes.utf8_chunks() {
+        // What is no text becomes one of these, as in `String::from_utf8_lossy`.
+        let instead = if chunk.invalid().is_empty() {
+            ""
+        } else {
+            "\u{fffd}"
+        };
+        for mut text in [chunk.valid(), instead] {
+            while !text.is_empty() {
+                let end = text.char_indices().nth(CHARACTERS_AT_ONCE);
+                let (piece, rest) = text.split_at(end.map_or(text.len(), |(end, _)| end));
+                out.extend_from_slice(escape(piece).as_bytes());
+                if out.len() > most {
+                    return Err(LimitError::TooLarge);
+                }
+                text = rest;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Whether an element has the mark of an encrypted value. The code that reads fields and
@@ -159,4 +192,47 @@ fn read_value(reader: &mut Reader<&[u8]>) -> Result<Vec<u8>, UnprotectError> {
         text.to_mut().retain(|byte| !byte.is_ascii_whitespace());
     }
     Ok(STANDARD.decode(text)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypt::ciphers::PlainCipher;
+
+    fn unprotected(xml: &str, mut left: usize) -> Result<(String, usize), UnprotectError> {
+        let cipher = &mut PlainCipher::new(&[]).unwrap();
+        let out = unprotect(xml.as_bytes(), cipher, &mut left)?;
+        Ok((String::from_utf8(out.to_vec()).unwrap(), left))
+    }
+
+    /// A quotation mark takes six letters.
+    #[test]
+    fn a_document_grows_no_further_than_it_may() {
+        let quotes = STANDARD.encode("\"".repeat(30_000));
+        let name = |text: &str| format!("<Group><Name Protected=\"True\">{text}</Name><Notes/></Group>");
+        let (packed, written) = (name(&quotes), name(&"&quot;".repeat(30_000)));
+        let more = written.len() - packed.len();
+        // Not `assert_eq`, which would print all of them.
+        assert!(unprotected(&packed, more + 7).unwrap() == (written, 7));
+        for left in [0, more / 2, more - 1] {
+            assert!(matches!(
+                unprotected(&packed, left),
+                Err(UnprotectError::Limit(LimitError::TooLarge))
+            ));
+        }
+
+        // The value of a field stays as long as it was.
+        let field = format!("<String><Key>a</Key><Value Protected=\"True\">{quotes}</Value></String>");
+        assert!(unprotected(&field, 0).unwrap() == (field, 0));
+    }
+
+    #[test]
+    fn a_text_in_pieces_is_the_whole_text() {
+        let mut bytes = "a\u{e4}<\u{1f511}&\"".repeat(700).into_bytes();
+        bytes.extend(b"\xff\xe2\x82 and \xc3");
+        let mut out = Vec::new();
+        write_text(&mut out, &bytes, usize::MAX).unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(out == escape(text).as_bytes());
+    }
 }

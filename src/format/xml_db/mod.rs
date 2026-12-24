@@ -34,8 +34,8 @@ use crate::{
 #[cfg(feature = "save_kdbx4")]
 use crate::{crypt::CryptographyError, db::DatabaseSaveError};
 
-/// Make a database of XML and the attachments that came with it. Those in the XML may unpack to
-/// `left` bytes, all of them together.
+/// Make a database of XML and the attachments that came with it. What the XML grows by when it is
+/// decrypted, and what the attachments in it unpack to, may be `left` bytes together.
 pub fn parse_xml(
     xml: Vec<u8>,
     header_attachments: Vec<Value<Vec<u8>>>,
@@ -44,7 +44,7 @@ pub fn parse_xml(
 ) -> Result<crate::db::Database, ParseXmlError> {
     check_xml(&xml, header_attachments.len())?;
     // Nothing after this line has the cipher.
-    let plain = protected::unprotect(&xml, inner_decryptor)?;
+    let plain = protected::unprotect(&xml, inner_decryptor, &mut left)?;
     drop(xml);
     with_stack_for_groups(|| {
         // As text and not as bytes: from those every value would be copied twice on its way.
