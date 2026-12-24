@@ -9,6 +9,8 @@ use crate::db::Entry;
 
 const DEFAULT_PERIOD: u64 = 30;
 const DEFAULT_DIGITS: u32 = 8;
+/// A code is made of 31 bits, and those have no more digits.
+const MAX_DIGITS: u32 = 10;
 
 /// Choices of hash algorithm for TOTP
 #[derive(Debug, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
@@ -88,6 +90,12 @@ pub enum TOTPError {
 
     #[error("Bad hash algorithm: '{}'", _0)]
     BadAlgorithm(String),
+
+    #[error("No code lasts for {} seconds", _0)]
+    BadPeriod(u64),
+
+    #[error("No code has {} digits", _0)]
+    BadDigits(u32),
 }
 
 impl std::str::FromStr for TOTP {
@@ -118,6 +126,14 @@ impl std::str::FromStr for TOTP {
                 "algorithm" => algorithm = v.parse()?,
                 _ => {}
             }
+        }
+
+        // Making a code divides by both.
+        if period == 0 {
+            return Err(TOTPError::BadPeriod(period));
+        }
+        if digits == 0 || digits > MAX_DIGITS {
+            return Err(TOTPError::BadDigits(digits));
         }
 
         let secret = secret.ok_or(TOTPError::MissingField("secret"))?;
@@ -195,6 +211,21 @@ mod kdbx4_otp_tests {
         assert_eq!(entry.get_raw_otp_value(), Some(otp_str));
 
         Ok(())
+    }
+
+    #[test]
+    fn a_link_with_numbers_no_code_can_have() {
+        let link = |more: &str| format!("otpauth://totp/a?secret=JBSWY3DPEHPK3PXP&{more}").parse::<TOTP>();
+        assert!(matches!(link("period=0"), Err(TOTPError::BadPeriod(0))));
+        for digits in [0, 11, 64, u32::MAX] {
+            let link = link(&format!("digits={digits}"));
+            assert!(matches!(link, Err(TOTPError::BadDigits(d)) if d == digits));
+        }
+        for more in ["digits=10", "digits=1", "period=1", "period=18446744073709551615"] {
+            let link = link(more).expect("a link");
+            assert!(!link.value_at(0).code.is_empty());
+            assert!(!link.value_at(u64::MAX).code.is_empty());
+        }
     }
 
     #[test]
