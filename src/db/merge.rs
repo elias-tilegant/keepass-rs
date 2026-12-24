@@ -238,6 +238,10 @@ impl Database {
 struct AttachmentNumbers<'a> {
     source: &'a Database,
     in_dest: HashMap<AttachmentId, AttachmentId>,
+    /// What the destination got, by its contents: equal ones can have several numbers in the source.
+    added: HashMap<(bool, &'a [u8]), AttachmentId>,
+    /// All numbers below are taken.
+    next: usize,
 }
 
 impl<'a> AttachmentNumbers<'a> {
@@ -252,7 +256,12 @@ impl<'a> AttachmentNumbers<'a> {
             .values()
             .filter_map(|attachment| Some((attachment.id(), *held.get(&attachment.contents())?)))
             .collect();
-        AttachmentNumbers { source, in_dest }
+        AttachmentNumbers {
+            source,
+            in_dest,
+            added: HashMap::new(),
+            next: 0,
+        }
     }
 
     /// The number of an attachment in the destination, which gets the contents if it has none
@@ -266,16 +275,22 @@ impl<'a> AttachmentNumbers<'a> {
                 return Ok(*known);
             }
         }
-        let new = AttachmentId::next_free(dest);
-        let data = attachment.data.clone();
-        dest.attachments.insert(new, Attachment { id: new, data });
-        // Equal contents can have several numbers in the source.
-        for other in self.source.attachments.values() {
-            if other.data == attachment.data {
-                self.in_dest.insert(other.id(), new);
+        let added = self.added.get(&attachment.contents()).copied();
+        let number = match added.filter(|added| dest.attachments.contains_key(added)) {
+            Some(added) => added,
+            None => {
+                while dest.attachments.contains_key(&AttachmentId::new(self.next)) {
+                    self.next += 1;
+                }
+                let id = AttachmentId::new(self.next);
+                let data = attachment.data.clone();
+                dest.attachments.insert(id, Attachment { id, data });
+                self.added.insert(attachment.contents(), id);
+                id
             }
-        }
-        Ok(new)
+        };
+        self.in_dest.insert(id, number);
+        Ok(number)
     }
 
     /// Clone an entry of the source with its earlier versions, all of them with the numbers of
@@ -308,39 +323,39 @@ impl<'a> AttachmentNumbers<'a> {
 /// on the source side, before any reference was copied.
 fn adopt_source_custom_icons(dest_db: &mut Database, source_db: &Database) {
     let mut translations: HashMap<CustomIconId, Option<CustomIconId>> = HashMap::new();
+    let mut by_data: HashMap<&[u8], CustomIconId> = dest_db
+        .custom_icons
+        .values()
+        .map(|icon| (icon.data.as_slice(), icon.id))
+        .collect();
+    let mut added = Vec::new();
     for id in referenced_custom_icons(dest_db) {
         if dest_db.custom_icons.contains_key(&id) {
             continue;
         }
         let translated = source_db.custom_icons.get(&id).map(|source_icon| {
-            let shared = dest_db
-                .custom_icons
-                .values()
-                .find(|existing| existing.data == source_icon.data)
-                .map(|existing| existing.id);
-            shared.unwrap_or_else(|| {
+            *by_data.entry(&source_icon.data).or_insert_with(|| {
                 // Keep the source uuid: it is free here by construction (the
                 // caller only asks about ids the destination lacks), and
                 // reusing it is what lets two copies of the same vault
                 // converge on one icon table instead of minting a fresh id on
                 // every merge.
-                let new_id = id;
-                dest_db.custom_icons.insert(
-                    new_id,
-                    CustomIcon {
-                        id: new_id,
-                        entries: HashSet::new(),
-                        groups: HashSet::new(),
-                        data: source_icon.data.clone(),
-                        name: source_icon.name.clone(),
-                        last_modification_time: source_icon.last_modification_time,
-                    },
-                );
-                new_id
+                added.push(CustomIcon {
+                    id,
+                    entries: HashSet::new(),
+                    groups: HashSet::new(),
+                    data: source_icon.data.clone(),
+                    name: source_icon.name.clone(),
+                    last_modification_time: source_icon.last_modification_time,
+                });
+                id
             })
         });
         translations.insert(id, translated);
     }
+    dest_db
+        .custom_icons
+        .extend(added.into_iter().map(|icon| (icon.id, icon)));
     if translations.is_empty() {
         return;
     }
@@ -514,6 +529,7 @@ fn merge_meta(dest_db: &mut Database, source_db: &Database) {
 /// meant which image.
 fn deconflict_custom_icons(dest_db: &Database, source_db: &Database) -> Option<Database> {
     let mut translations: HashMap<CustomIconId, CustomIconId> = HashMap::new();
+    let mut taken = HashSet::new();
     for (id, source_icon) in &source_db.custom_icons {
         let collides = dest_db
             .custom_icons
@@ -527,7 +543,7 @@ fn deconflict_custom_icons(dest_db: &Database, source_db: &Database) -> Option<D
         // in this same pass.
         while dest_db.custom_icons.contains_key(&fresh)
             || source_db.custom_icons.contains_key(&fresh)
-            || translations.values().any(|taken| *taken == fresh)
+            || !taken.insert(fresh)
         {
             fresh = CustomIconId::new();
         }
