@@ -179,6 +179,7 @@ fn read_value(reader: &mut Reader<&[u8]>) -> Result<Vec<u8>, UnprotectError> {
             }
             Event::Comment(_) | Event::PI(_) => continue,
             Event::End(_) => break,
+            Event::Eof => return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into()),
             _ => return Err(UnprotectError::NotText),
         };
         // An attachment is one long text. It is not copied.
@@ -224,6 +225,17 @@ mod tests {
         // The value of a field stays as long as it was.
         let field = format!("<String><Key>a</Key><Value Protected=\"True\">{quotes}</Value></String>");
         assert!(unprotected(&field, 0).unwrap() == (field, 0));
+    }
+
+    #[test]
+    fn a_document_that_ends_in_a_value() {
+        for (xml, says) in [
+            ("<Name Protected=\"True\">AAAA", "end of file"),
+            ("<Name Protected=\"True\">AA<b/>AA</Name>", "other than text"),
+        ] {
+            let error = unprotected(xml, 0).unwrap_err().to_string();
+            assert!(error.contains(says), "{}", error);
+        }
     }
 
     #[test]
