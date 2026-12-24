@@ -1,9 +1,17 @@
-use byteorder::{ByteOrder, LittleEndian};
 use hex_literal::hex;
-use hybrid_array::{typenum::U64, Array as GenericArray};
+use hybrid_array::{
+    typenum::{U32, U64},
+    Array as GenericArray,
+};
 use thiserror::Error;
 
+use crate::format::bytes::Bytes;
+
 pub const HMAC_KEY_END: [u8; 1] = hex!("01");
+
+/// How much a block holds. A reader has to take a whole one before it can check it.
+#[cfg(feature = "save_kdbx4")]
+const BLOCK_SIZE: usize = 1024 * 1024;
 
 /// Read from a HMAC block stream into a raw buffer
 pub(crate) fn read_hmac_block_stream(
@@ -13,35 +21,19 @@ pub(crate) fn read_hmac_block_stream(
     // keepassxc src/streams/HmacBlockStream.cpp
 
     let mut out = Vec::new();
+    let mut data = Bytes::new(data);
 
-    let mut pos = 0;
-    let mut block_index: u64 = 0;
-
-    while pos < data.len() {
-        let hmac = data.get(pos..(pos + 32)).ok_or(BlockStreamError::Eof)?;
-        let size_bytes = data.get((pos + 32)..(pos + 36)).ok_or(BlockStreamError::Eof)?;
-        let size = LittleEndian::read_u32(size_bytes) as usize;
-        let block = data
-            .get((pos + 36)..(pos + 36 + size))
-            .ok_or(BlockStreamError::Eof)?;
+    for block_index in 0.. {
+        let hmac = data.take(32).ok_or(BlockStreamError::Eof)?;
+        let block = data.with_length().ok_or(BlockStreamError::Eof)?;
 
         // verify block hmac
-        let hmac_block_key = get_hmac_block_key(block_index, key);
-        let mut block_index_buf = [0u8; 8];
-        LittleEndian::write_u64(&mut block_index_buf, block_index);
-
-        if hmac
-            != crate::crypt::calculate_hmac(&[&block_index_buf, size_bytes, block], &hmac_block_key)
-                .expect("Block stream key always correctly sized")
-                .as_slice()
-        {
+        if hmac != get_block_hmac(block_index, block, key).as_slice() {
             return Err(BlockStreamError::BlockHashMismatch { block_index });
         }
 
-        pos += 36 + size;
-        block_index += 1;
-
-        if size == 0 {
+        // Only the empty block tells that nothing is missing.
+        if block.is_empty() {
             break;
         }
 
@@ -53,55 +45,33 @@ pub(crate) fn read_hmac_block_stream(
 
 #[cfg(feature = "save_kdbx4")]
 /// Write a raw buffer as a HMAC block stream
-pub(crate) fn write_hmac_block_stream(data: &[u8], key: &GenericArray<u8, U64>) -> Vec<u8> {
-    let mut out = Vec::new();
+pub(crate) fn write_hmac_block_stream(
+    data: &[u8],
+    key: &GenericArray<u8, U64>,
+    writer: &mut dyn std::io::Write,
+) -> std::io::Result<()> {
+    // the end of the HMAC block stream should be an empty block, but with a valid HMAC
+    let blocks = data.chunks(BLOCK_SIZE).chain(std::iter::once(&[][..]));
 
-    let mut pos = 0;
-    let mut block_index = 0;
-
-    while pos < data.len() {
-        let size = data.len() - pos;
-
-        let block = &data[pos..(pos + size)];
-
-        let mut size_bytes: Vec<u8> = vec![0; 4];
-        LittleEndian::write_u32(&mut size_bytes, size as u32);
-
-        // Generate block hmac
-        let hmac_block_key = get_hmac_block_key(block_index, key);
-        let mut block_index_buf = [0u8; 8];
-        LittleEndian::write_u64(&mut block_index_buf, block_index);
-
-        let hmac = crate::crypt::calculate_hmac(&[&block_index_buf, &size_bytes, block], &hmac_block_key)
-            .expect("Block stream key always correctly sized");
-
-        pos += 36 + size;
-        block_index += 1;
-
-        out.extend_from_slice(&hmac);
-        out.extend_from_slice(&size_bytes);
-        out.extend_from_slice(block);
+    for (block_index, block) in (0..).zip(blocks) {
+        writer.write_all(&get_block_hmac(block_index, block, key))?;
+        writer.write_all(&(block.len() as u32).to_le_bytes())?;
+        writer.write_all(block)?;
     }
 
-    // the end of the HMAC block stream should be an empty block, but with a valid HMAC
-    let hmac_block_key = get_hmac_block_key(block_index, key);
-    let mut block_index_buf = [0u8; 8];
-    LittleEndian::write_u64(&mut block_index_buf, block_index);
+    Ok(())
+}
 
-    let size_bytes = vec![0; 4];
-    let hmac = crate::crypt::calculate_hmac(&[&block_index_buf, &size_bytes, &[]], &hmac_block_key)
-        .expect("Block stream key always correctly sized");
-
-    out.extend_from_slice(&hmac);
-    out.extend_from_slice(&size_bytes);
-
-    out
+/// The HMAC of a block, over its place, its length and its contents
+fn get_block_hmac(block_index: u64, block: &[u8], key: &GenericArray<u8, U64>) -> GenericArray<u8, U32> {
+    let index = block_index.to_le_bytes();
+    let size = (block.len() as u32).to_le_bytes();
+    crate::crypt::calculate_hmac(&[&index, &size, block], &get_hmac_block_key(block_index, key))
+        .expect("Block stream key always correctly sized")
 }
 
 pub(crate) fn get_hmac_block_key(block_index: u64, key: &GenericArray<u8, U64>) -> GenericArray<u8, U64> {
-    let mut buf = [0u8; 8];
-    LittleEndian::write_u64(&mut buf, block_index);
-    crate::crypt::calculate_sha512(&[&buf, key])
+    crate::crypt::calculate_sha512(&[&block_index.to_le_bytes(), key])
 }
 
 /// Errors reading from the HMAC block stream
@@ -112,4 +82,59 @@ pub enum BlockStreamError {
 
     #[error("unexpected end of file")]
     Eof,
+}
+
+#[cfg(all(test, feature = "save_kdbx4"))]
+mod tests {
+    use super::*;
+
+    const MIB: usize = 1024 * 1024;
+
+    fn key() -> GenericArray<u8, U64> {
+        crate::crypt::calculate_sha512(&[b"key"])
+    }
+
+    /// The lengths of the blocks, as they stand in the stream.
+    fn blocks(stream: &[u8]) -> Vec<usize> {
+        let mut stream = Bytes::new(stream);
+        std::iter::from_fn(|| {
+            stream.take(32)?;
+            stream.with_length().map(|block| block.len())
+        })
+        .collect()
+    }
+
+    fn written(data: &[u8]) -> Vec<u8> {
+        let mut stream = Vec::new();
+        write_hmac_block_stream(data, &key(), &mut stream).unwrap();
+        stream
+    }
+
+    /// KeePass and KeePassXC write blocks of this size. The length of one has 32 bits only, and
+    /// KeePass reads it as a number with a sign.
+    #[test]
+    fn a_block_has_a_mebibyte_at_most() {
+        for (length, expected) in [
+            (0, vec![0]),
+            (5, vec![5, 0]),
+            (MIB, vec![MIB, 0]),
+            (2 * MIB + 7, vec![MIB, MIB, 7, 0]),
+        ] {
+            let data: Vec<u8> = (0..length).map(|byte| byte as u8).collect();
+            let stream = written(&data);
+            assert_eq!(blocks(&stream), expected);
+            assert!(read_hmac_block_stream(&stream, &key()).unwrap() == data);
+        }
+    }
+
+    /// The last block is empty. Without it the file was cut, and be it between two blocks.
+    #[test]
+    fn a_stream_without_its_last_block_was_cut() {
+        let block = 36 + MIB;
+        let stream = written(&vec![1; 2 * MIB]);
+        for length in [0, 1, 36, block - 1, block, block + 1, 2 * block, 2 * block + 35] {
+            let result = read_hmac_block_stream(&stream[..length], &key());
+            assert!(matches!(result, Err(BlockStreamError::Eof)), "{}", length);
+        }
+    }
 }

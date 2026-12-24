@@ -123,8 +123,7 @@ pub fn dump_kdbx4(
     writer.write_all(&header_sha256)?;
     writer.write_all(&header_hmac)?;
 
-    let payload_hmac = hmac_block_stream::write_hmac_block_stream(&payload_encrypted, &hmac_key);
-    writer.write_all(&payload_hmac)?;
+    hmac_block_stream::write_hmac_block_stream(&payload_encrypted, &hmac_key, writer)?;
 
     Ok(())
 }
