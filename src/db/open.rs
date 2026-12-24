@@ -77,6 +77,7 @@ pub enum DatabaseOpenError {
     #[error(transparent)]
     Key(#[from] crate::key::DatabaseKeyError),
 
+    /// The parameters of the key derivation cannot be used. This is never a wrong key.
     #[error(transparent)]
     Cryptography(#[from] crate::crypt::CryptographyError),
 

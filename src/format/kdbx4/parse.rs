@@ -11,7 +11,7 @@ use thiserror::Error;
 use crate::{
     compression::{UnpackError, Unpacked},
     config::{CompressionConfig, DatabaseConfig, InnerCipherConfig, KdfConfig, OuterCipherConfig},
-    crypt::{self, ciphers::Cipher},
+    crypt::{self, ciphers::Cipher, CryptographyError},
     db::{Database, DatabaseFormatError, DatabaseOpenError, Value},
     format::{
         bytes::{u32_at_start, Bytes},
@@ -133,8 +133,9 @@ pub(crate) fn decrypt_kdbx4(
     // Decrypt and decompress encrypted payload
     let payload_compressed = outer_header
         .outer_cipher_config
-        .get_cipher(&master_key, &outer_header.outer_iv)?
-        .decrypt(&payload_encrypted)?;
+        .get_cipher(&master_key, &outer_header.outer_iv)
+        .and_then(|mut cipher| cipher.decrypt(&payload_encrypted))
+        .map_err(Kdbx4OpenError::Payload)?;
 
     drop(payload_encrypted);
 
@@ -405,6 +406,9 @@ pub enum Kdbx4OpenError {
 
     #[error(transparent)]
     BlockStream(#[from] hmac_block_stream::BlockStreamError),
+
+    #[error("error decrypting the contents: {0}")]
+    Payload(#[from] CryptographyError),
 
     #[error("error unpacking the contents: {0}")]
     Unpack(#[from] UnpackError),

@@ -1,7 +1,7 @@
 use crate::{
     compression::{UnpackError, Unpacked},
     config::{CompressionConfig, DatabaseConfig, InnerCipherConfig, KdfConfig, OuterCipherConfig},
-    crypt::{calculate_sha256, ciphers::Cipher},
+    crypt::{calculate_sha256, ciphers::Cipher, CryptographyError},
     db::{Database, DatabaseFormatError, DatabaseOpenError},
     format::{
         bytes::{u32_at_start, u64_at_start, Bytes},
@@ -242,17 +242,29 @@ pub(crate) fn decrypt_kdbx3(
 
     let master_key = calculate_sha256(&[header.master_seed.as_ref(), &transformed_key]);
 
-    // Decrypt payload
-    let payload = config
-        .outer_cipher_config
-        .get_cipher(&master_key, header.outer_iv.as_ref())?
-        .decrypt(payload_encrypted)?;
+    let outer_iv = &header.outer_iv;
+    let decrypt = |start: Option<&[u8]>| {
+        let mut cipher = config.outer_cipher_config.get_cipher(&master_key, outer_iv)?;
+        match start {
+            Some(start) => cipher.decrypt_start(start),
+            None => cipher.decrypt(payload_encrypted),
+        }
+    };
 
-    // Check if we decrypted correctly
-    let mut payload = Bytes::new(&payload);
-    if payload.take(STREAM_START_SIZE) != Some(header.stream_start.as_slice()) {
+    // Check the key by the first bytes alone. What is wrong with the rest is not the key.
+    let start = payload_encrypted
+        .get(..STREAM_START_SIZE)
+        .ok_or(DatabaseOpenError::UnexpectedEof)?;
+    if decrypt(Some(start)).map_err(Kdbx3OpenError::Payload)? != header.stream_start {
         return Err(DatabaseKeyError::IncorrectKey.into());
     }
+
+    // Decrypt payload
+    let payload = decrypt(None).map_err(Kdbx3OpenError::Payload)?;
+    let mut payload = Bytes::new(&payload);
+    payload
+        .take(STREAM_START_SIZE)
+        .ok_or(DatabaseOpenError::UnexpectedEof)?;
 
     let mut buf = Vec::new();
 
@@ -301,6 +313,9 @@ pub(crate) fn decrypt_kdbx3(
 pub enum Kdbx3OpenError {
     #[error(transparent)]
     OuterHeader(#[from] Kdbx3OuterHeaderError),
+
+    #[error("error decrypting the contents: {0}")]
+    Payload(#[from] CryptographyError),
 
     #[error("block hash mismatch at block index {0}")]
     BlockHashMismatch(usize),

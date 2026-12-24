@@ -29,6 +29,9 @@ struct KDBHeader {
     pub transform_rounds: u32,
 }
 
+/// The size of a block of AES and of Twofish.
+const BLOCK_SIZE: usize = 16;
+
 const HEADER_SIZE: usize = 4 + 4 + 4 + 4 + 16 + 16 + 4 + 4 + 32 + 32 + 4; // first 4 bytes are the KeePass magic
 
 impl TryFrom<&[u8]> for KDBHeader {
@@ -428,27 +431,30 @@ pub(crate) fn parse_kdb(data: &[u8], db_key: &DatabaseKey) -> Result<Database, D
         )));
     };
 
-    // Decrypt payload
-    #[allow(clippy::expect_used)] // master key is fixed-length, should never fail
+    // The contents are whole blocks. If there is a part of one, the file was cut.
+    if payload_encrypted.is_empty() || payload_encrypted.len() % BLOCK_SIZE != 0 {
+        return Err(DatabaseOpenError::UnexpectedEof);
+    }
+
+    // Decrypt payload. With another key there are random bytes at the end, where the padding tells
+    // its length. So whatever is wrong with that is the key, as it is with the hash.
+    let incorrect_key = || DatabaseOpenError::Key(DatabaseKeyError::IncorrectKey);
     let payload_padded = outer_cipher_config
         .get_cipher(&master_key, header.encryption_iv.as_ref())
-        .expect("Database key correctly derived")
-        .decrypt(payload_encrypted)?;
+        .and_then(|mut cipher| cipher.decrypt(payload_encrypted))
+        .map_err(|_| incorrect_key())?;
 
-    let padlen = payload_padded
-        .last()
-        .copied()
-        .ok_or(DatabaseOpenError::UnexpectedEof)? as usize;
+    let padlen = payload_padded.last().map_or(0, |last| usize::from(*last));
     let payload = payload_padded
         .len()
         .checked_sub(padlen)
         .and_then(|length| payload_padded.get(..length))
-        .ok_or(DatabaseOpenError::UnexpectedEof)?;
+        .ok_or_else(incorrect_key)?;
 
     // Check if we decrypted correctly
     let hash = calculate_sha256(&[payload]);
     if header.contents_hash != hash.as_slice() {
-        return Err(DatabaseOpenError::Key(DatabaseKeyError::IncorrectKey));
+        return Err(incorrect_key());
     }
 
     let config = DatabaseConfig {

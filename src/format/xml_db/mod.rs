@@ -10,7 +10,7 @@ pub mod entry;
 pub mod group;
 mod ids;
 pub mod meta;
-mod protected;
+pub mod protected;
 pub mod times;
 pub mod timestamp;
 

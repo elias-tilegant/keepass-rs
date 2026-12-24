@@ -24,6 +24,12 @@ const STREAM_START: [u8; 32] = [5; 32];
 const CHACHA20: [u8; 16] = [
     0xd6, 0x03, 0x8a, 0x2b, 0x8b, 0x6f, 0x4c, 0xb5, 0xa5, 0x24, 0x33, 0x9a, 0x31, 0xdb, 0xb5, 0x9a,
 ];
+const AES: [u8; 16] = [
+    0x31, 0xc1, 0xf2, 0xe6, 0xbf, 0x71, 0x43, 0x50, 0xbe, 0x58, 0x05, 0x21, 0x6a, 0xfc, 0x5a, 0xff,
+];
+const TWOFISH: [u8; 16] = [
+    0xad, 0x68, 0xf2, 0x9f, 0x57, 0x6f, 0x4b, 0xb9, 0xa3, 0x6a, 0xd4, 0x7a, 0xf9, 0x65, 0x34, 0x6c,
+];
 const AES_KDF: [u8; 16] = [
     0xc9, 0xd9, 0xf3, 0x9a, 0x62, 0x8a, 0x44, 0x60, 0xbf, 0x74, 0x0d, 0x08, 0xc1, 0x8a, 0x4f, 0xea,
 ];
@@ -56,6 +62,40 @@ fn chacha20(key: &[u8], data: &[u8]) -> Vec<u8> {
         .unwrap()
         .apply_keystream(&mut data);
     data
+}
+
+/// The ciphers a file can be encrypted with as a whole.
+#[derive(Clone, Copy, Debug)]
+pub enum Outer {
+    ChaCha20,
+    Aes,
+    Twofish,
+}
+
+impl Outer {
+    pub const ALL: [Outer; 3] = [Outer::ChaCha20, Outer::Aes, Outer::Twofish];
+
+    /// The fields of its number and of its initialization vector.
+    fn fields(self, field: impl Fn(u8, &[u8]) -> Vec<u8>) -> Vec<u8> {
+        match self {
+            Outer::ChaCha20 => [field(2, &CHACHA20), field(7, &OUTER_IV)].concat(),
+            Outer::Aes => [field(2, &AES), field(7, &[3; 16])].concat(),
+            Outer::Twofish => [field(2, &TWOFISH), field(7, &[3; 16])].concat(),
+        }
+    }
+
+    fn encrypt(self, key: &[u8], data: &[u8]) -> Vec<u8> {
+        use cipher::block_padding::Pkcs7;
+        match self {
+            Outer::ChaCha20 => chacha20(key, data),
+            Outer::Aes => cbc::Encryptor::<Aes256>::new_from_slices(key, &[3; 16])
+                .unwrap()
+                .encrypt_padded_vec::<Pkcs7>(data),
+            Outer::Twofish => cbc::Encryptor::<twofish::Twofish>::new_from_slices(key, &[3; 16])
+                .unwrap()
+                .encrypt_padded_vec::<Pkcs7>(data),
+        }
+    }
 }
 
 /// The ciphers a file can encrypt single values with.
@@ -153,6 +193,19 @@ pub fn field(kind: u8, value: &[u8]) -> Vec<u8> {
     out
 }
 
+/// One field of the outer header of a KDBX 3 file.
+fn short_field(kind: u8, value: &[u8]) -> Vec<u8> {
+    let mut out = vec![kind];
+    out.extend((value.len() as u16).to_le_bytes());
+    out.extend(value);
+    out
+}
+
+fn replaced(bytes: &[u8], old: &[u8], new: &[u8]) -> Vec<u8> {
+    let at = bytes.windows(old.len()).position(|part| part == old).unwrap();
+    [&bytes[..at], new, &bytes[at + old.len()..]].concat()
+}
+
 /// The parts of a KDBX 4 file. `new` gives a valid one.
 #[derive(Clone)]
 pub struct Kdbx4 {
@@ -160,6 +213,7 @@ pub struct Kdbx4 {
     pub header: Vec<u8>,
     pub inner_header: Vec<u8>,
     pub xml: Vec<u8>,
+    outer: Outer,
 }
 
 impl Kdbx4 {
@@ -173,6 +227,7 @@ impl Kdbx4 {
             ]
             .concat(),
             xml: xml.as_ref().to_vec(),
+            outer: Outer::ChaCha20,
         }
     }
 
@@ -181,6 +236,12 @@ impl Kdbx4 {
         let mut file = Self::new(stream.protect(xml));
         file.inner_header[5..9].copy_from_slice(&stream.number());
         file
+    }
+
+    pub fn encrypted_with(mut self, outer: Outer) -> Self {
+        self.header = replaced(&self.header, &self.outer.fields(field), &outer.fields(field));
+        self.outer = outer;
+        self
     }
 
     pub fn kdf_parameters() -> Vec<u8> {
@@ -197,10 +258,9 @@ impl Kdbx4 {
             vec![
                 0x03, 0xd9, 0xa2, 0x9a, 0x67, 0xfb, 0x4b, 0xb5, 0x01, 0x00, 0x04, 0x00,
             ],
-            field(2, &CHACHA20),
+            Outer::ChaCha20.fields(field),
             field(3, &1u32.to_le_bytes()), // gzip
             field(4, &MASTER_SEED),
-            field(7, &OUTER_IV),
             field(11, kdf_parameters),
             field(0, b"\r\n\r\n"),
         ]
@@ -231,7 +291,7 @@ impl Kdbx4 {
         let mut file = self.header.clone();
         file.extend(sha256(&[&self.header]));
         file.extend(hmac(&block_key(u64::MAX), &[&self.header]));
-        let encrypted = chacha20(&master_key, compressed);
+        let encrypted = self.outer.encrypt(&master_key, compressed);
         for (index, &block) in [encrypted.as_slice(), &[]].iter().enumerate() {
             let index = index as u64;
             let size = (block.len() as u32).to_le_bytes();
@@ -249,6 +309,7 @@ pub struct Kdbx3 {
     /// The outer header, from the signature to its end field.
     pub header: Vec<u8>,
     pub xml: Vec<u8>,
+    outer: Outer,
 }
 
 impl Kdbx3 {
@@ -256,6 +317,7 @@ impl Kdbx3 {
         Kdbx3 {
             header: Self::header_with_stream_start(&STREAM_START),
             xml: xml.as_ref().to_vec(),
+            outer: Outer::ChaCha20,
         }
     }
 
@@ -268,23 +330,24 @@ impl Kdbx3 {
         file
     }
 
+    pub fn encrypted_with(mut self, outer: Outer) -> Self {
+        let (old, new) = (self.outer.fields(short_field), outer.fields(short_field));
+        self.header = replaced(&self.header, &old, &new);
+        self.outer = outer;
+        self
+    }
+
     pub fn header_with_stream_start(stream_start: &[u8]) -> Vec<u8> {
-        let field = |kind: u8, value: &[u8]| {
-            let mut out = vec![kind];
-            out.extend((value.len() as u16).to_le_bytes());
-            out.extend(value);
-            out
-        };
+        let field = short_field;
         [
             vec![
                 0x03, 0xd9, 0xa2, 0x9a, 0x67, 0xfb, 0x4b, 0xb5, 0x01, 0x00, 0x03, 0x00,
             ],
-            field(2, &CHACHA20),
+            Outer::ChaCha20.fields(short_field),
             field(3, &1u32.to_le_bytes()), // gzip
             field(4, &MASTER_SEED),
             field(5, &KDF_SEED),
             field(6, &KDF_ROUNDS.to_le_bytes()),
-            field(7, &OUTER_IV),
             field(8, &INNER_KEY),
             field(9, stream_start),
             field(10, &3u32.to_le_bytes()), // the inner stream is ChaCha20
@@ -316,7 +379,7 @@ impl Kdbx3 {
     /// Seal bytes that take the place of the stream start and the blocks.
     pub fn seal_payload(&self, payload: &[u8]) -> Vec<u8> {
         let master_key = sha256(&[&MASTER_SEED, &transformed_key(&composite_key())]);
-        [self.header.clone(), chacha20(&master_key, payload)].concat()
+        [self.header.clone(), self.outer.encrypt(&master_key, payload)].concat()
     }
 }
 

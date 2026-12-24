@@ -1,11 +1,12 @@
 //! Error types that this crate can return
 
 pub use crate::{
+    compression::UnpackError,
     config::{CompressionConfigError, InnerCipherConfigError, KdfConfigError, OuterCipherConfigError},
     crypt::CryptographyError,
     db::{
         CustomIconNotFoundError, DatabaseFormatError, DatabaseOpenError, DestinationGroupNotFoundError,
-        MoveGroupError, ParseColorError,
+        LimitError, MoveGroupError, ParseColorError,
     },
     format::{
         hmac_block_stream::BlockStreamError,
@@ -13,7 +14,7 @@ pub use crate::{
         kdbx3::{Kdbx3OpenError, Kdbx3OuterHeaderError},
         kdbx4::{Kdbx4InnerHeaderError, Kdbx4OpenError, Kdbx4OuterHeaderError},
         variant_dictionary::VariantDictionaryError,
-        xml_db::ParseXmlError,
+        xml_db::{meta::AttachmentError, protected::UnprotectError, ParseXmlError},
         DatabaseVersionParseError,
     },
     key::{DatabaseKeyError, ParseXmlKeyFileError},

@@ -130,9 +130,8 @@ mod headers {
     #[test]
     fn a_file_that_ends_too_early() {
         let xml = document(&entry(1, "Mail", ""));
-        // The last block of a KDBX 4 file is empty and takes 36 bytes. All else is there without it.
-        for (file, needed) in [(Kdbx4::new(&xml).seal(), 36), (Kdbx3::new(&xml).seal(), 0)] {
-            for end in 0..file.len() - needed {
+        for file in [Kdbx4::new(&xml).seal(), Kdbx3::new(&xml).seal()] {
+            for end in 0..file.len() {
                 assert!(Database::parse(&file[..end], key()).is_err(), "{}", end);
             }
         }
@@ -285,7 +284,7 @@ mod headers {
 
     #[test]
     fn a_kdb_file_with_too_much_padding() {
-        for payload in [&[200][..], &[0; 0], &[255; 17]] {
+        for payload in [&[200][..], &[255; 17]] {
             assert!(Database::parse(&kdb_with_payload(0, 0, payload), key()).is_err());
         }
     }
@@ -298,6 +297,84 @@ mod headers {
             .with_keyfile(&mut key_file.as_bytes())
             .unwrap();
         assert!(Database::parse(&kdb(&[], &[]), key).is_err());
+    }
+}
+
+/// Somebody who reads that the password is wrong types it again. For a damaged file that is no help.
+mod wrong_password {
+    use super::*;
+    use keepass::{db::DatabaseOpenError::*, error::DatabaseKeyError, DatabaseKey};
+    use seal::Outer;
+
+    fn is_wrong_password(file: &[u8], key: DatabaseKey) -> bool {
+        matches!(
+            Database::parse(file, key),
+            Err(Key(DatabaseKeyError::IncorrectKey))
+        )
+    }
+
+    /// Whole files of every kind, each with the bytes its header has.
+    fn files() -> Vec<(String, Vec<u8>, usize)> {
+        let xml = document(&entry(1, "Mail", ""));
+        let mut files = Vec::new();
+        for &outer in &Outer::ALL {
+            let file = Kdbx4::new(&xml).encrypted_with(outer);
+            files.push((format!("KDBX 4, {outer:?}"), file.seal(), file.header.len() + 64));
+            let file = Kdbx3::new(&xml).encrypted_with(outer);
+            files.push((format!("KDBX 3, {outer:?}"), file.seal(), file.header.len() + 32));
+        }
+        files
+    }
+
+    #[test]
+    fn a_wrong_password_is_wrong_in_every_format() {
+        let mut files = files();
+        // Small enough that random bytes at the end are more than there are.
+        files.push(("KDB".to_string(), kdb(&[kdb_group(1, 0)], &[]), 0));
+        files.push(("KDB without contents".to_string(), kdb(&[], &[]), 0));
+        for (format, file, _) in files {
+            assert!(Database::parse(&file, key()).is_ok(), "{}", format);
+            for number in 0..2_000 {
+                let key = DatabaseKey::new().with_password(&number.to_string());
+                assert!(is_wrong_password(&file, key), "{}, {}", format, number);
+            }
+        }
+    }
+
+    /// The first bytes tell that the password is right. After them it is the file.
+    #[test]
+    fn a_damaged_file_has_no_wrong_password() {
+        for (format, file, header) in files() {
+            for at in header..file.len() {
+                let mut other = file.clone();
+                other[at] ^= 0x55;
+                for file in [&other[..], &file[..at]] {
+                    let error = Database::parse(file, key()).err();
+                    let is_damaged = matches!(error, Some(Format(_)) | Some(UnexpectedEof));
+                    // CBC does not notice a change in the padding, and nothing reads that.
+                    assert!(
+                        is_damaged || error.is_none() && file.len() == other.len(),
+                        "{}, {}: {:?}",
+                        format,
+                        at,
+                        error
+                    );
+                }
+            }
+        }
+    }
+
+    /// Nobody can tell a KDB file that was changed from one with another password, but one that was
+    /// cut in a block.
+    #[test]
+    fn a_kdb_file_that_was_cut() {
+        let file = kdb(&[kdb_group(1, 0)], &[]);
+        assert!(matches!(
+            Database::parse(&file[..file.len() - 5], key()),
+            Err(UnexpectedEof)
+        ));
+        assert!(matches!(Database::parse(&file[..124], key()), Err(UnexpectedEof)));
+        assert!(is_wrong_password(&file[..file.len() - 16], key()));
     }
 }
 
