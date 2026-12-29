@@ -89,7 +89,7 @@ fn read(notes: &str, more: &str) -> Vec<Entry> {
 /// They used to be written as they are, and another program can write a reference.
 #[test]
 fn one_that_is_in_a_file_does_not_stay() {
-    let references = "one&#11;two&#xC;three&#1;&#x1b;&#31;&#xFFFE;&#65535;";
+    let references = "one&#11;two&#xC;three&#0;&#x00;&#1;&#x1b;&#31;&#xFFFE;&#65535;";
     let section = format!("<![CDATA[{PASTED}]]>");
     for there in [PASTED, references, &section] {
         for entry in read(there, "") {
@@ -120,6 +120,23 @@ fn a_carriage_return_is_part_of_a_line_break() {
     }
 }
 
+/// One that ends a text is a break of its own, whatever comes after it.
+#[test]
+fn two_line_breaks_stay_two() {
+    for there in [
+        "one\r&#10;two",
+        "one\r&#xA;two",
+        "one\r&#13;two",
+        "one\r<![CDATA[\n\u{1}two]]>",
+        "one\r<![CDATA[\ntwo]]>",
+        "one&#13;&#10;&#13;&#10;two",
+    ] {
+        for entry in read(there, "") {
+            assert_eq!(entry.get(fields::NOTES), Some("one\n\ntwo"), "{there:?}");
+        }
+    }
+}
+
 /// With one name for both, one of the values would be lost.
 #[test]
 fn two_names_stay_two() {
@@ -128,12 +145,17 @@ fn two_names_stay_two() {
         field("Host", "1"),
         field("Host\u{1}", "2"),
         field("Password&#1;", "3"),
+        // Any element can be encrypted, even a name.
+        "<String><Key Protected=\"True\">{{Port\u{1}}}</Key><Value>4</Value></String>".into(),
+        field("Port", "5"),
     ]
     .concat();
     for entry in read("", &more) {
         assert_eq!(entry.get("Host"), Some("1"));
         assert_eq!(entry.get("Host_"), Some("2"));
         assert_eq!(entry.get("Password_"), Some("3"));
+        assert_eq!(entry.get("Port_"), Some("4"));
+        assert_eq!(entry.get("Port"), Some("5"));
     }
 
     let mut db = Database::new();
