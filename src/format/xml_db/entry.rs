@@ -6,7 +6,10 @@ use zeroize::{Zeroize, Zeroizing};
 use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "save_kdbx4")]
-use crate::crypt::{ciphers::Cipher, CryptographyError};
+use crate::{
+    crypt::{ciphers::Cipher, CryptographyError},
+    format::xml_db::characters,
+};
 use crate::{
     db::{AttachmentId, Color, EntryId, GroupId, Value},
     format::xml_db::{
@@ -182,7 +185,7 @@ impl Entry {
             };
 
             string_fields.push(StringField {
-                key: k.clone(),
+                key: characters::name(k).into_owned(),
                 value,
             });
         }
@@ -192,7 +195,7 @@ impl Entry {
             // One without contents would name those of another.
             if let Some(&value_ref) = places.get(attachment) {
                 binary_fields.push(BinaryField {
-                    key: key.clone(),
+                    key: characters::name(key).into_owned(),
                     value: BinaryValue { value_ref },
                 });
             }

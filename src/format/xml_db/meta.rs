@@ -5,6 +5,8 @@ use thiserror::Error;
 
 use base64::{engine::general_purpose as base64_engine, Engine as _};
 
+#[cfg(feature = "save_kdbx4")]
+use crate::format::xml_db::characters;
 use crate::{
     compression::{GZipCompression, UnpackError, Unpacked},
     db::Color,
@@ -298,7 +300,7 @@ impl CustomData {
                 let last_modification_time = item.last_modification_time.as_ref().map(|t| (*t).into());
 
                 CustomDataItem {
-                    key: key.clone(),
+                    key: characters::name(key).into_owned(),
                     value,
                     last_modification_time,
                 }

@@ -18,7 +18,10 @@ use zeroize::Zeroizing;
 
 use crate::{
     crypt::{ciphers::Cipher, CryptographyError},
-    format::limits::{LimitError, MAX_OPEN_ELEMENTS},
+    format::{
+        limits::{LimitError, MAX_OPEN_ELEMENTS},
+        xml_db::characters,
+    },
 };
 
 #[derive(Debug, Error)]
@@ -58,10 +61,13 @@ enum Parent {
     Field,
     /// `Binaries`, which has the attachments of a KDBX 3 file.
     Attachments,
+    /// `Key`, which has the name of a field or an attachment.
+    Name,
     Other,
 }
 
-/// The same document with its protected values decrypted.
+/// The same document with its protected values decrypted, and without the characters XML cannot
+/// hold.
 ///
 /// Those of fields and attachments stay in Base64, because they can be what XML cannot hold. Their
 /// mark tells so to the code that reads them. Anything else with the mark becomes the text it
@@ -102,6 +108,7 @@ pub(super) fn unprotect(
                 open.push(match element.local_name().as_ref() {
                     b"String" => Parent::Field,
                     b"Binaries" => Parent::Attachments,
+                    b"Key" => Parent::Name,
                     _ => Parent::Other,
                 });
                 if open.len() > MAX_OPEN_ELEMENTS {
@@ -115,7 +122,7 @@ pub(super) fn unprotect(
             _ => {}
         }
         let is_end = matches!(event, Event::End(_));
-        writer.write_event(event)?;
+        writer.write_event(characters::event(event, open.last() == Some(&Parent::Name))?)?;
         // What comes after the document is not read. It can be the padding of a cipher.
         if is_end && open.is_empty() {
             break;
@@ -141,7 +148,7 @@ fn write_text(out: &mut Vec<u8>, bytes: &[u8], most: usize) -> Result<(), LimitE
             while !text.is_empty() {
                 let end = text.char_indices().nth(CHARACTERS_AT_ONCE);
                 let (piece, rest) = text.split_at(end.map_or(text.len(), |(end, _)| end));
-                out.extend_from_slice(escape(piece).as_bytes());
+                out.extend_from_slice(escape(characters::text(piece)).as_bytes());
                 if out.len() > most {
                     return Err(LimitError::TooLarge);
                 }
