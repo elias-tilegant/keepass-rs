@@ -5,6 +5,7 @@
 //!
 //! See <https://keepass.info/help/download/KDBX_XML.xsd> for an XML schema.
 
+mod characters;
 pub mod custom_serde;
 pub mod entry;
 pub mod group;
@@ -43,8 +44,9 @@ pub fn parse_xml(
     mut left: usize,
 ) -> Result<crate::db::Database, ParseXmlError> {
     // Nothing after this line has the cipher.
-    let plain = protected::unprotect(&xml, inner_decryptor, &mut left)?;
+    let mut plain = protected::unprotect(&xml, inner_decryptor, &mut left)?;
     drop(xml);
+    characters::keep_what_xml_can_hold(&mut plain);
     // Not before: a text that is encrypted does not show what becomes of it.
     check_xml(&plain, header_attachments.len())?;
     with_stack_for_groups(|| {
@@ -105,7 +107,9 @@ pub fn to_xml(
 
     let xml = with_stack_for_groups(|| -> Result<_, DatabaseSaveError> {
         let kdbx = KeePassFile::db_to_xml(db, &places, inner_encryptor)?;
-        Ok(quick_xml::se::to_string_with_root("KeePassFile", &kdbx)?.into_bytes())
+        let mut xml = quick_xml::se::to_string_with_root("KeePassFile", &kdbx)?.into_bytes();
+        characters::keep_what_xml_can_hold(&mut xml);
+        Ok(xml)
     })??;
 
     let attachments = in_use.iter().map(|id| db.attachments[id].data.clone()).collect();
